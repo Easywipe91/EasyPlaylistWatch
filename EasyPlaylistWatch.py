@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -1209,9 +1209,10 @@ class App(tk.Tk):
         self.bind("<Unmap>", self.on_unmap)
 
         from_autostart = "--tray" in sys.argv
-        if (from_autostart or self.cfg.get("autostart")) and self.client_var.get() \
+        # Playlist-Log startet automatisch, wenn es zuletzt an war (wie die Rotation)
+        if self.cfg.get("watch_on", True) and self.client_var.get() \
                 and self.pl_var.get() and os.path.exists(TOKEN_FILE):
-            self.after(500, self.toggle)
+            self.after(500, lambda: self.toggle(manual=False))
         if self.cfg.get("rotation_on") and self.client_var.get() and self.pl_var.get() \
                 and os.path.exists(TOKEN_FILE):
             self.after(800, lambda: self.toggle_rotation(manual=False))
@@ -1546,11 +1547,14 @@ class App(tk.Tk):
             self.after(0, lambda: (self.login_btn.config(state="normal"), self.update_status()))
         threading.Thread(target=work, daemon=True).start()
 
-    def toggle(self):
+    def toggle(self, manual=True):
         if self.watcher:
             self.watcher.stop()
             self.watcher = None
             self.start_btn.config(text="▶ Start")
+            if manual:
+                self.cfg["watch_on"] = False  # merken: Log bleibt auch nach Neustart aus
+                self.save_cfg()
             return
         pid = parse_playlist_id(self.pl_var.get())
         if not pid:
@@ -1560,6 +1564,7 @@ class App(tk.Tk):
         if not sp.logged_in():
             messagebox.showwarning(APP, "Bitte zuerst einloggen.")
             return
+        self.cfg["watch_on"] = True  # merken: Log startet beim naechsten Start automatisch
         self.save_cfg()
         self.watcher = Watcher(sp, pid, self.interval(), self.out)
         self.watcher.start()
