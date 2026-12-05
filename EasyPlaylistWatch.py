@@ -1094,6 +1094,30 @@ class Rotation(threading.Thread):
 
 
 
+# ---------------------------------------------------------------- Design
+THEMES = {
+    "dark": {"bg": "#1e1f22", "panel": "#2b2d31", "field": "#232428", "fg": "#e3e5e8", "muted": "#9aa0a6",
+             "border": "#3a3c42", "accent": "#5865f2", "hover": "#383a40",
+             "add": "#57d98a", "del": "#f2777a", "err": "#f5c451", "round": "#8ab4f8"},
+    "light": {"bg": "#f3f3f3", "panel": "#e6e6e6", "field": "#ffffff", "fg": "#1f1f1f", "muted": "#5f6368",
+              "border": "#c8c8c8", "accent": "#3b5bdb", "hover": "#d9d9d9",
+              "add": "#1a7f37", "del": "#c62828", "err": "#b26a00", "round": "#3949ab"},
+}
+
+
+def set_dark_titlebar(win, dark):
+    """Windows 10/11: Titelleiste des Fensters dunkel/hell schalten."""
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (neu / alt)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- GUI
 class App(tk.Tk):
     def __init__(self):
@@ -1149,6 +1173,9 @@ class App(tk.Tk):
         self.close_tray_var = tk.BooleanVar(value=self.cfg.get("close_to_tray", True))
         ttk.Checkbutton(opts, text="Schließen/Minimieren → ins Tray",
                         variable=self.close_tray_var, command=self.save_cfg).pack(side="left", padx=12)
+        self.dark_var = tk.BooleanVar(value=self.cfg.get("dark", True))
+        ttk.Checkbutton(opts, text="Dunkles Design", variable=self.dark_var,
+                        command=self.on_theme_changed).pack(side="right")
 
         rot = ttk.LabelFrame(self, text="Rotation – jeder Song genau einmal, dann neu gemischt", padding=6)
         rot.pack(fill="x", padx=8, pady=(8, 0))
@@ -1192,6 +1219,10 @@ class App(tk.Tk):
         self.texts = {}
         for key, title, path in (("pl", "Playlist-Änderungen", LOG_FILE), ("rot", "Rotation (gespielt)", ROT_LOG_FILE)):
             t = scrolledtext.ScrolledText(tabs, font=("Consolas", 10), state="disabled", wrap="none")
+            t.vbar.pack_forget()  # klassische Leiste laesst sich unter Windows nicht einfaerben
+            vsb = ttk.Scrollbar(t.frame, orient="vertical", command=t.yview)
+            vsb.pack(side="right", fill="y", before=t)
+            t.configure(yscrollcommand=vsb.set)
             t.tag_config("add", foreground="#1a7f37")
             t.tag_config("del", foreground="#c62828")
             t.tag_config("err", foreground="#b26a00")
@@ -1205,6 +1236,7 @@ class App(tk.Tk):
             except OSError:
                 pass
 
+        self.apply_theme()
         self.cmds = queue.Queue()  # Befehle aus dem Tray-Thread
         self.tray = None
         self.start_tray()
@@ -1282,6 +1314,57 @@ class App(tk.Tk):
         if not self._sp or self._sp.client_id != cid:
             self._sp = Spotify(cid)
         return self._sp
+
+    # --- Design
+    def apply_theme(self):
+        dark = self.dark_var.get()
+        c = THEMES["dark" if dark else "light"]
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        st.configure(".", background=c["bg"], foreground=c["fg"], fieldbackground=c["field"],
+                     bordercolor=c["border"], lightcolor=c["panel"], darkcolor=c["panel"],
+                     troughcolor=c["bg"], selectbackground=c["accent"], selectforeground="#ffffff",
+                     insertcolor=c["fg"], focuscolor=c["accent"], font=("Segoe UI", 9))
+        st.configure("TButton", background=c["panel"], foreground=c["fg"], padding=(10, 4),
+                     bordercolor=c["border"], focusthickness=0)
+        st.map("TButton", background=[("pressed", c["accent"]), ("active", c["hover"]), ("disabled", c["bg"])],
+               foreground=[("disabled", c["muted"])])
+        st.configure("TCheckbutton", background=c["bg"], foreground=c["fg"],
+                     indicatorbackground=c["field"], indicatorforeground=c["fg"])
+        st.map("TCheckbutton", background=[("active", c["bg"])],
+               indicatorbackground=[("selected", c["accent"]), ("active", c["hover"])],
+               indicatorforeground=[("selected", "#ffffff")])
+        st.configure("TLabelframe", background=c["bg"], bordercolor=c["border"])
+        st.configure("TLabelframe.Label", background=c["bg"], foreground=c["muted"])
+        st.configure("TNotebook", background=c["bg"], bordercolor=c["border"], tabmargins=(0, 2, 0, 0))
+        st.configure("TNotebook.Tab", background=c["panel"], foreground=c["muted"], padding=(12, 4),
+                     bordercolor=c["border"])
+        st.map("TNotebook.Tab", background=[("selected", c["field"])], foreground=[("selected", c["fg"])])
+        for w in ("TEntry", "TSpinbox"):
+            st.configure(w, fieldbackground=c["field"], foreground=c["fg"], insertcolor=c["fg"],
+                         bordercolor=c["border"], arrowcolor=c["fg"], background=c["panel"])
+        st.configure("Vertical.TScrollbar", background=c["panel"], troughcolor=c["bg"],
+                     bordercolor=c["bg"], arrowcolor=c["muted"])
+        st.configure("Horizontal.TScrollbar", background=c["panel"], troughcolor=c["bg"],
+                     bordercolor=c["bg"], arrowcolor=c["muted"])
+        st.configure("TPanedwindow", background=c["border"])
+        self.configure(bg=c["bg"])
+        self.option_add("*TCombobox*Listbox.background", c["field"])
+        for t in self.texts.values():
+            t.configure(bg=c["field"], fg=c["fg"], insertbackground=c["fg"], selectbackground=c["accent"],
+                        relief="flat", highlightthickness=1, highlightbackground=c["border"],
+                        highlightcolor=c["border"])
+            for tag in ("add", "del", "err", "round"):
+                t.tag_config(tag, foreground=c[tag])
+        self.played_list.configure(bg=c["field"], fg=c["fg"], selectbackground=c["accent"],
+                                   selectforeground="#ffffff", relief="flat", highlightthickness=1,
+                                   highlightbackground=c["border"], highlightcolor=c["border"])
+        self.after(50, lambda: set_dark_titlebar(self, dark))
+
+    def on_theme_changed(self):
+        self.cfg["dark"] = self.dark_var.get()
+        self.save_cfg()
+        self.apply_theme()
 
     # --- Seitenleiste: schon gespielte Songs dieser Runde
     def update_played_list(self):
@@ -1628,8 +1711,45 @@ def selftest():
         sys.exit(0)
 
 
+def screenshot_mode():
+    """--screenshot <datei> [--light]: Fenster mit Beispielinhalt oeffnen, Bildschirmfoto speichern, beenden."""
+    if "--screenshot" not in sys.argv:
+        return
+    out = sys.argv[sys.argv.index("--screenshot") + 1]
+    app = App()
+    app.dark_var.set("--light" not in sys.argv)
+    app.apply_theme()
+    demo = [("pl", "[05.12.2026 12:43:09] + HINZUGEFÜGT  Duzoe - Feelin Dead [Stereo Out] (von max)"),
+            ("pl", "[05.12.2026 12:42:26] - ENTFERNT     TR3N TEN - One Little Pigeon"),
+            ("rot", "[05.12.2026 08:37:16] Rotation aktiv: Runde 1 · 102/1235 gespielt"),
+            ("rot", "[05.12.2026 08:37:31] → als Nächstes eingereiht: Seether, Amy Lee - Broken"),
+            ("rot", "[05.12.2026 08:37:41] ✓ gespielt: Kollegah - Rotlichtsonate   (Runde 1 · 103/1235 gespielt)"),
+            ("rot", "[05.12.2026 08:41:02] ↷ lief in Runde 1 schon – überspringe: AC/DC - Back In Black"),
+            ("rot", "[05.12.2026 08:41:05] ! Fehler: Remote end closed connection without response"),
+            ("rot", "[05.12.2026 08:45:00] ■ Runde 1 abgeschlossen – alle 1235 Songs liefen")]
+    for key, line in demo:
+        app.append(line, key)
+    for i, t in enumerate(["Seether, Amy Lee - Broken", "Kollegah - Rotlichtsonate", "Queen - Don't Stop Me Now"]):
+        app.played_list.insert("end", f"{3 - i:>4}. {t}")
+    app.side_head.config(text="Runde 1 – gespielt: 103/1235")
+    app.deiconify()
+    app.lift()
+    app.attributes("-topmost", True)
+
+    def shot():
+        from PIL import ImageGrab
+        app.update()
+        x, y = app.winfo_rootx(), app.winfo_rooty()
+        ImageGrab.grab(bbox=(x, y, x + app.winfo_width(), y + app.winfo_height()), all_screens=True).save(out)
+        app.quit_app()
+    app.after(2500, shot)
+    app.mainloop()
+    sys.exit(0)
+
+
 if __name__ == "__main__":
     selftest()
+    screenshot_mode()
     _instance_lock = single_instance(wait_s=30 if "--after-update" in sys.argv else 0)
     if not _instance_lock:
         msg = f"{APP} läuft bereits (siehe Tray-Symbol unten rechts)."
