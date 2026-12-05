@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -1218,16 +1218,17 @@ class App(tk.Tk):
         self._played_sig = None
         self.texts = {}
         for key, title, path in (("pl", "Playlist-Änderungen", LOG_FILE), ("rot", "Rotation (gespielt)", ROT_LOG_FILE)):
-            t = scrolledtext.ScrolledText(tabs, font=("Consolas", 10), state="disabled", wrap="none")
-            t.vbar.pack_forget()  # klassische Leiste laesst sich unter Windows nicht einfaerben
-            vsb = ttk.Scrollbar(t.frame, orient="vertical", command=t.yview)
-            vsb.pack(side="right", fill="y", before=t)
+            box = ttk.Frame(tabs)
+            t = tk.Text(box, font=("Consolas", 10), state="disabled", wrap="none")
+            vsb = ttk.Scrollbar(box, orient="vertical", command=t.yview)  # ttk: laesst sich einfaerben
+            vsb.pack(side="right", fill="y")
+            t.pack(side="left", fill="both", expand=True)
             t.configure(yscrollcommand=vsb.set)
             t.tag_config("add", foreground="#1a7f37")
             t.tag_config("del", foreground="#c62828")
             t.tag_config("err", foreground="#b26a00")
             t.tag_config("round", foreground="#3949ab")
-            tabs.add(t, text=title)
+            tabs.add(box, text=title)
             self.texts[key] = t
             try:  # letzte Zeilen der Logdatei anzeigen
                 with open(path, encoding="utf-8") as f:
@@ -1236,13 +1237,10 @@ class App(tk.Tk):
             except OSError:
                 pass
 
-        self._mark("GUI aufgebaut")
         self.apply_theme()
-        self._mark("Design angewendet")
         self.cmds = queue.Queue()  # Befehle aus dem Tray-Thread
         self.tray = None
         self.start_tray()
-        self._mark("Tray gestartet")
         if not self.tray:
             self.tray_btn.config(state="disabled")
 
@@ -1317,11 +1315,6 @@ class App(tk.Tk):
         if not self._sp or self._sp.client_id != cid:
             self._sp = Spotify(cid)
         return self._sp
-
-    def _mark(self, t):
-        m = globals().get("App_mark")
-        if m:
-            m(t)
 
     # --- Design
     def apply_theme(self):
@@ -1719,61 +1712,8 @@ def selftest():
         sys.exit(0)
 
 
-def screenshot_mode():
-    """--screenshot <datei> [--light]: Fenster mit Beispielinhalt oeffnen, Bildschirmfoto speichern, beenden."""
-    if "--screenshot" not in sys.argv:
-        return
-    out = sys.argv[sys.argv.index("--screenshot") + 1]
-
-    def mark(t):
-        with open(out + ".log", "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%H:%M:%S')} {t}\n")
-    threading.Timer(30, lambda: (mark("Notbremse"), os._exit(1))).start()
-    mark("start")
-    global App_mark
-    App_mark = mark
-    app = App()
-    mark("App erstellt")
-    app.dark_var.set("--light" not in sys.argv)
-    app.apply_theme()
-    demo = [("pl", "[05.12.2026 12:43:09] + HINZUGEFÜGT  Duzoe - Feelin Dead [Stereo Out] (von max)"),
-            ("pl", "[05.12.2026 12:42:26] - ENTFERNT     TR3N TEN - One Little Pigeon"),
-            ("rot", "[05.12.2026 08:37:16] Rotation aktiv: Runde 1 · 102/1235 gespielt"),
-            ("rot", "[05.12.2026 08:37:31] → als Nächstes eingereiht: Seether, Amy Lee - Broken"),
-            ("rot", "[05.12.2026 08:37:41] ✓ gespielt: Kollegah - Rotlichtsonate   (Runde 1 · 103/1235 gespielt)"),
-            ("rot", "[05.12.2026 08:41:02] ↷ lief in Runde 1 schon – überspringe: AC/DC - Back In Black"),
-            ("rot", "[05.12.2026 08:41:05] ! Fehler: Remote end closed connection without response"),
-            ("rot", "[05.12.2026 08:45:00] ■ Runde 1 abgeschlossen – alle 1235 Songs liefen")]
-    for key, line in demo:
-        app.append(line, key)
-    for i, t in enumerate(["Seether, Amy Lee - Broken", "Kollegah - Rotlichtsonate", "Queen - Don't Stop Me Now"]):
-        app.played_list.insert("end", f"{3 - i:>4}. {t}")
-    app.side_head.config(text="Runde 1 – gespielt: 103/1235")
-    app.deiconify()
-    app.lift()
-    app.attributes("-topmost", True)
-
-    def shot():
-        try:
-            from PIL import ImageGrab
-            app.update()
-            x, y = app.winfo_rootx(), app.winfo_rooty()
-            ImageGrab.grab(bbox=(x, y, x + app.winfo_width(), y + app.winfo_height()), all_screens=True).save(out)
-        except Exception:
-            import traceback
-            with open(out + ".error.txt", "w", encoding="utf-8") as f:
-                f.write(traceback.format_exc())
-        finally:
-            os._exit(0)  # sofort beenden (Tray-Thread etc. nicht abwarten)
-    mark("vor mainloop")
-    app.after(2500, shot)
-    app.mainloop()
-    os._exit(0)
-
-
 if __name__ == "__main__":
     selftest()
-    screenshot_mode()
     _instance_lock = single_instance(wait_s=30 if "--after-update" in sys.argv else 0)
     if not _instance_lock:
         msg = f"{APP} läuft bereits (siehe Tray-Symbol unten rechts)."

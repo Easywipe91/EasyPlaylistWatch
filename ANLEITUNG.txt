@@ -66,6 +66,12 @@ Hinweise:
 - Das Tool loggt nur, solange es laeuft (Fenster oder Tray).
 
 
+DESIGN
+------
+- Haken "Dunkles Design" (oben rechts): dunkel/hell umschalten, wirkt sofort
+  und bleibt gespeichert. Standard ist dunkel.
+
+
 AUTOSTART & TRAY
 ----------------
 - Haken "Mit Windows starten": Tool startet bei der Windows-Anmeldung und

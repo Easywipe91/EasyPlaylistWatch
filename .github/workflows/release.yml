@@ -67,25 +67,6 @@ jobs:
           if (!(Test-Path "$d\selftest_ok.txt")) { throw "Neue Version ist nach dem Update NICHT gestartet" }
           Get-Content "$d\selftest_ok.txt"
 
-      - name: Screenshots der Oberflaeche (dunkel + hell)
-        timeout-minutes: 3
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          foreach ($a in @(@("--screenshot","$env:RUNNER_TEMP\gui_dark.png"), @("--screenshot","$env:RUNNER_TEMP\gui_light.png","--light"))) {
-            $p = Start-Process -FilePath dist\EasyPlaylistWatch.exe -ArgumentList $a -PassThru
-            if (-not $p.WaitForExit(40000)) { Write-Host "Zeitlimit - beende"; Stop-Process -Name EasyPlaylistWatch -Force -ErrorAction SilentlyContinue }
-          }
-          Get-Content $env:RUNNER_TEMP\gui_*.log -ErrorAction SilentlyContinue
-          Get-ChildItem $env:RUNNER_TEMP\gui_* | Format-Table Name, Length
-          Get-Content $env:RUNNER_TEMP\gui_*.error.txt -ErrorAction SilentlyContinue
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: screenshots
-          path: ${{ runner.temp }}/gui_*
-          if-no-files-found: warn
-
       - name: Release erstellen
         if: steps.exists.outputs.skip == 'false'
         uses: softprops/action-gh-release@v2
