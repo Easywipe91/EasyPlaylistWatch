@@ -1236,10 +1236,13 @@ class App(tk.Tk):
             except OSError:
                 pass
 
+        self._mark("GUI aufgebaut")
         self.apply_theme()
+        self._mark("Design angewendet")
         self.cmds = queue.Queue()  # Befehle aus dem Tray-Thread
         self.tray = None
         self.start_tray()
+        self._mark("Tray gestartet")
         if not self.tray:
             self.tray_btn.config(state="disabled")
 
@@ -1314,6 +1317,11 @@ class App(tk.Tk):
         if not self._sp or self._sp.client_id != cid:
             self._sp = Spotify(cid)
         return self._sp
+
+    def _mark(self, t):
+        m = globals().get("App_mark")
+        if m:
+            m(t)
 
     # --- Design
     def apply_theme(self):
@@ -1716,7 +1724,16 @@ def screenshot_mode():
     if "--screenshot" not in sys.argv:
         return
     out = sys.argv[sys.argv.index("--screenshot") + 1]
+
+    def mark(t):
+        with open(out + ".log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {t}\n")
+    threading.Timer(30, lambda: (mark("Notbremse"), os._exit(1))).start()
+    mark("start")
+    global App_mark
+    App_mark = mark
     app = App()
+    mark("App erstellt")
     app.dark_var.set("--light" not in sys.argv)
     app.apply_theme()
     demo = [("pl", "[05.12.2026 12:43:09] + HINZUGEFÜGT  Duzoe - Feelin Dead [Stereo Out] (von max)"),
@@ -1748,8 +1765,8 @@ def screenshot_mode():
                 f.write(traceback.format_exc())
         finally:
             os._exit(0)  # sofort beenden (Tray-Thread etc. nicht abwarten)
+    mark("vor mainloop")
     app.after(2500, shot)
-    app.after(20000, lambda: os._exit(1))  # Notbremse
     app.mainloop()
     os._exit(0)
 

@@ -72,8 +72,11 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          Start-Process -FilePath dist\EasyPlaylistWatch.exe -ArgumentList "--screenshot","$env:RUNNER_TEMP\gui_dark.png" -Wait
-          Start-Process -FilePath dist\EasyPlaylistWatch.exe -ArgumentList "--screenshot","$env:RUNNER_TEMP\gui_light.png","--light" -Wait
+          foreach ($a in @(@("--screenshot","$env:RUNNER_TEMP\gui_dark.png"), @("--screenshot","$env:RUNNER_TEMP\gui_light.png","--light"))) {
+            $p = Start-Process -FilePath dist\EasyPlaylistWatch.exe -ArgumentList $a -PassThru
+            if (-not $p.WaitForExit(40000)) { Write-Host "Zeitlimit - beende"; Stop-Process -Name EasyPlaylistWatch -Force -ErrorAction SilentlyContinue }
+          }
+          Get-Content $env:RUNNER_TEMP\gui_*.log -ErrorAction SilentlyContinue
           Get-ChildItem $env:RUNNER_TEMP\gui_* | Format-Table Name, Length
           Get-Content $env:RUNNER_TEMP\gui_*.error.txt -ErrorAction SilentlyContinue
 
