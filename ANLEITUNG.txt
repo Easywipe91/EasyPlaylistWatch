@@ -117,6 +117,11 @@ EINMAL neu auf "Bei Spotify einloggen" klicken (zusaetzliche Rechte).
   Skip springt zum naechsten offenen Song der Rotation; ob der uebersprungene
   Song zaehlt, richtet sich nach dem Haken "Uebersprungene zaehlen als gespielt".
   Ohne laufende Rotation wirken sie wie die normalen Spotify-Tasten.
+- Songs aus Pausen: War das Tool pausiert (Abfragelimit, beendet, offline),
+  fragt es danach den Spotify-Verlauf ab und traegt Playlist-Songs, die in
+  der Zeit liefen, als gespielt nach ("lief waehrend der Pause"). Spotify
+  liefert max. die letzten 50 Songs und nur solche, die ~30 s liefen.
+  Benoetigt einmaliges Neu-Einloggen (ab v1.0.2).
 - "Runde zuruecksetzen": alles auf Anfang - wieder Runde 1, 0 gespielt,
   neu gemischt. Wirkt sofort (auch wenn die Rotation gerade aus ist).
 

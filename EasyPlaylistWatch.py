@@ -25,11 +25,13 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
-          "user-read-playback-state user-modify-playback-state user-read-currently-playing")
+          "user-read-playback-state user-modify-playback-state user-read-currently-playing "
+          "user-read-recently-played")
+RECENT_SCOPE = "user-read-recently-played"
 PLAYER_SCOPE = "user-modify-playback-state"
 API = "https://api.spotify.com/v1"
 
@@ -413,6 +415,14 @@ class Spotify:
     def next_track(self, device_id=None):
         self.request("POST", "/me/player/next" + self._dev(device_id))
 
+    def has_recent_scope(self):
+        return RECENT_SCOPE in self.token.get("scope", "")
+
+    def recently_played(self, after_s):
+        """Zuletzt gehoerte Songs (max. 50) seit after_s (Unix-Zeit). Spotify fuehrt nur Songs ab ~30 s."""
+        d = self.get(f"/me/player/recently-played?limit=50&after={int(after_s * 1000)}") or {}
+        return d.get("items") or []
+
     def get_queue(self):
         """Naechste Songs (eigene Warteschlange + Kontext)."""
         return [i for i in ((self.get("/me/player/queue") or {}).get("queue") or []) if i]
@@ -600,6 +610,8 @@ class Rotation(threading.Thread):
         self.by_key = {}
         self.reset_on_start = bool(st.get("reset"))
         self.saved_cur = st.get("last_cur")  # lief beim letzten Beenden
+        self.last_active = st.get("last_active")  # wann das Tool zuletzt erfolgreich mit Spotify sprach
+        self.recent_ok = True
         # wie oft steht ein Song (von uns eingereiht) noch in Spotifys Warteschlange
         self.pending = collections.Counter(st.get("pending", {}) if isinstance(st.get("pending"), dict) else {})
         if self.queued_uri and not self.pending[self.queued_uri]:
@@ -629,6 +641,7 @@ class Rotation(threading.Thread):
         save_json(self.sfile, {
             "round": self.round, "played": self.played, "order": self.order,
             "queued_after": self.queued_after, "queued_uri": self.queued_uri, "last_cur": self.cur,
+            "last_active": self.last_active,
             "pending": {u: n for u, n in self.pending.items() if n > 0 and u in self.pool},
             "titles": {u: self.titles[u] for u in self.pool if u in self.titles},
         })
@@ -682,6 +695,41 @@ class Rotation(threading.Thread):
             return linked
         artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
         return self.by_key.get(self.song_key(item.get("name"), artists), uri)
+
+    def backfill(self, since):
+        """Songs nachtragen, die liefen, waehrend das Tool pausiert war (Sperre, aus, offline)."""
+        if not self.recent_ok:
+            return
+        if not self.sp.has_recent_scope():
+            self.warn_once("norecent", "⚠ Für das Nachtragen von Songs aus Pausen bitte einmal neu einloggen")
+            self.recent_ok = False
+            return
+        try:
+            items = self.sp.recently_played(since)
+        except SpotifyError as e:
+            if "Abfragelimit" in str(e) or "429" in str(e):
+                raise
+            self.log(f"⚠ Spotify-Verlauf nicht verfügbar ({str(e)[:80]}) – Nachtragen aus Pausen aus")
+            self.recent_ok = False
+            return
+        def ts(it):
+            return (it.get("played_at") or "")[:19]
+        n = 0
+        for it in sorted(items, key=ts):
+            tr = it.get("track") or {}
+            uri = self.norm(tr)
+            if uri in self.pool and uri not in self.played:
+                try:
+                    t = dt.datetime.strptime(ts(it), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
+                    when = t.astimezone().strftime("%H.%M Uhr")
+                except ValueError:
+                    when = "?"
+                self.mark_played(uri, f"lief während der Pause, {when}")
+                n += 1
+        if len(items) >= 50:
+            self.log("⚠ Pause war lang – Spotify liefert nur die letzten 50 Songs, ältere fehlen evtl.")
+        if n:
+            self.log(f"⟲ {n} Song(s) aus der Pause nachgetragen")
 
     # --- Logik
     def refresh(self):
@@ -932,10 +980,18 @@ class Rotation(threading.Thread):
                     self.cur_counted = True  # laufenden Song nicht in die neue Runde 1 zaehlen
                     self.round = 0
                     self.new_round(announce=False)
+                if self.last_active and time.time() - self.last_active > 90:
+                    self.backfill(self.last_active)
+                    self.last_active = time.time()
+                    self.save()
                 while not self.cmds.empty():
                     self.handle_cmd(self.cmds.get())
                     self.next_wait = 2
                 self.step()
+                first_active = self.last_active is None
+                self.last_active = time.time()
+                if first_active:
+                    self.save()
                 errors = 0
             except Exception as e:
                 errors += 1
