@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -436,12 +436,18 @@ class Spotify:
                 snap = (self.get(f"/playlists/{pid}?fields=snapshot_id") or {}).get("snapshot_id")
             except SpotifyError:
                 pass
+            cache_file = os.path.join(BASE_DIR, f"playlist_cache_{pid}.json")
             cached = self.pl_cache.get(pid)
+            if not cached:  # Cache von der Platte (uebersteht Neustarts)
+                d = load_json(cache_file, {})
+                if d.get("snapshot") and d.get("tracks"):
+                    cached = self.pl_cache[pid] = (d["snapshot"], d["tracks"])
             if snap and cached and cached[0] == snap:
                 return list(cached[1])
             tracks = self._fetch_tracks(pid, progress)
             if snap:
                 self.pl_cache[pid] = (snap, tracks)
+                save_json(cache_file, {"snapshot": snap, "tracks": tracks})
             return list(tracks)
 
     def _fetch_tracks(self, pid, progress=None):
@@ -474,6 +480,7 @@ class Spotify:
                 progress(len(tracks), page.get("total") or len(tracks))
             if not page.get("next"):
                 break
+            time.sleep(0.4)  # nicht alle Seiten auf einmal abfragen (Abfragelimit)
             page = self.get(page["next"])
         return tracks
 

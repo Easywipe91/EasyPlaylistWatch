@@ -143,6 +143,7 @@ playlist_log.txt      - das Log
 config.json           - Client ID, Playlist, Intervall
 token.json            - Spotify-Login (nicht weitergeben!)
 state_<ID>.json       - letzter bekannter Stand der Playlist
+playlist_cache_<ID>.json - zwischengespeicherte Playlist (spart Abfragen beim Start)
 
 Autostart beim Oeffnen: in config.json  "autostart": true  ergaenzen.
 Neu einloggen: token.json loeschen.

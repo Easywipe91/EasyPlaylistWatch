@@ -13,3 +13,4 @@ state_*.json
 rotation_*.json
 playlist_log.txt
 rotation_log.txt
+playlist_cache_*.json
