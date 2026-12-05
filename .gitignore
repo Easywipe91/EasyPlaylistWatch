@@ -1,0 +1,15 @@
+# Build
+build/
+dist/
+*.spec
+__pycache__/
+*.exe.new
+
+# Persoenliche Daten des Tools (niemals hochladen!)
+config.json
+token.json
+ratelimit.json
+state_*.json
+rotation_*.json
+playlist_log.txt
+rotation_log.txt

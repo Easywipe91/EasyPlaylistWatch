@@ -1,0 +1,42 @@
+name: Release bauen
+
+# Startet, sobald ein Versions-Tag wie v1.0.1 gepusht wird.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Versionsnummer pruefen (Tag muss zu APP_VERSION passen)
+        shell: python
+        run: |
+          import os, re, sys
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("vV")
+          src = open("EasyPlaylistWatch.py", encoding="utf-8").read()
+          ver = re.search(r'APP_VERSION = "([^"]+)"', src).group(1)
+          print(f"Tag: {tag}  APP_VERSION: {ver}")
+          sys.exit(0 if tag == ver else "Tag und APP_VERSION stimmen nicht ueberein")
+
+      - name: Abhaengigkeiten installieren
+        run: python -m pip install --upgrade pyinstaller truststore pystray pillow
+
+      - name: EXE bauen
+        run: python -m PyInstaller --onefile --noconsole --name EasyPlaylistWatch EasyPlaylistWatch.py
+
+      - name: Release erstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/EasyPlaylistWatch.exe
+          generate_release_notes: true

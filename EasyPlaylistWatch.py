@@ -1,0 +1,1511 @@
+"""
+EasyPlaylistWatch - loggt, wann Titel in einer Spotify-Playlist hinzugefuegt
+oder entfernt werden (Datum, Uhrzeit, Titel, Kuenstler, Album, hinzugefuegt von).
+
+Nur Python-Standardbibliothek. Login per Spotify OAuth (PKCE, kein Client Secret).
+"""
+import base64
+import collections
+import datetime as dt
+import hashlib
+import http.server
+import json
+import os
+import queue
+import re
+import secrets
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from tkinter import messagebox, scrolledtext, ttk
+
+APP = "EasyPlaylistWatch"
+APP_VERSION = "1.0.0"
+GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
+REDIRECT_URI = "http://127.0.0.1:8888/callback"
+SCOPES = ("playlist-read-private playlist-read-collaborative "
+          "user-read-playback-state user-modify-playback-state user-read-currently-playing")
+PLAYER_SCOPE = "user-modify-playback-state"
+API = "https://api.spotify.com/v1"
+
+# Daten liegen neben der .exe bzw. dem Skript
+BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
+LOG_FILE = os.path.join(BASE_DIR, "playlist_log.txt")
+LIMIT_FILE = os.path.join(BASE_DIR, "ratelimit.json")
+ROT_LOG_FILE = os.path.join(BASE_DIR, "rotation_log.txt")
+
+
+# ---------------------------------------------------------------- Autostart / Tray
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --tray'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    return f'"{pyw}" "{os.path.abspath(__file__)}" --tray'
+
+
+def autostart_get():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP)
+            return True
+    except (ImportError, OSError):
+        return False
+
+
+def autostart_set(enable):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if enable:
+            winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, APP)
+            except FileNotFoundError:
+                pass
+
+
+def make_tray_image():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, 62, 62), radius=12, fill=(88, 101, 242))
+    for y in (16, 28, 40):
+        d.rounded_rectangle((12, y, 38, y + 6), radius=3, fill=(255, 255, 255))
+    d.rounded_rectangle((44, 30, 50, 52), radius=2, fill=(255, 255, 255))
+    d.rounded_rectangle((36, 38, 58, 44), radius=2, fill=(255, 255, 255))
+    return img
+
+
+# ---------------------------------------------------------------- Updates (GitHub Releases)
+def version_tuple(v):
+    nums = [int(x) for x in re.findall(r"\d+", v or "")[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
+def check_for_update():
+    """Liefert (version, download_url, groesse) des neuesten Releases oder None."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": APP})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        rel = json.load(r)
+    tag = rel.get("tag_name", "")
+    if version_tuple(tag) <= version_tuple(APP_VERSION):
+        return None
+    for a in rel.get("assets", []):
+        if a.get("name", "").lower().endswith(".exe"):
+            return tag.lstrip("vV"), a["browser_download_url"], a.get("size", 0), rel.get("body", "")
+    return None
+
+
+def download_and_install(url, size, progress=None):
+    """Laedt die neue .exe herunter und tauscht sie per Hilfsskript aus, sobald das Tool beendet ist."""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("Automatisches Update geht nur mit der .exe-Version.")
+    exe = sys.executable
+    new = exe + ".new"
+    req = urllib.request.Request(url, headers={"User-Agent": APP})
+    got = 0
+    with urllib.request.urlopen(req, timeout=60) as r, open(new, "wb") as f:
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            if progress:
+                progress(got, size)
+    if size and got != size:
+        os.remove(new)
+        raise RuntimeError(f"Download unvollständig ({got} von {size} Bytes).")
+    bat = os.path.join(os.environ.get("TEMP", BASE_DIR), "EasyPlaylistWatch_update.bat")
+    pid = os.getpid()
+    with open(bat, "w", encoding="mbcs" if os.name == "nt" else "utf-8") as f:
+        f.write(f"""@echo off
+:wait
+tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)
+set n=0
+:move
+move /y "{new}" "{exe}" >nul 2>&1
+if not errorlevel 1 goto ok
+set /a n+=1
+if %n% geq 15 goto ok
+timeout /t 1 /nobreak >nul
+goto move
+:ok
+start "" "{exe}"
+del "%~f0"
+""")
+    import subprocess
+    subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000 | 0x00000008, close_fds=True)  # kein Fenster, losgeloest
+
+
+# ---------------------------------------------------------------- SSL
+def setup_ssl():
+    """Nutzt den Windows-Zertifikatsspeicher (wichtig in Firmennetzen mit
+    SSL-Inspection). Optional: eigene CA-Datei per config.json "ca_file"."""
+    import ssl
+    try:
+        import truststore  # prueft wie Windows/Browser selbst
+        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        mode = "Windows-Zertifikatsspeicher"
+    except ImportError:
+        ctx = ssl.create_default_context()
+        mode = "Python-Standard"
+    ca = load_json(CONFIG_FILE, {}).get("ca_file")
+    if ca and os.path.exists(ca):
+        ctx.load_verify_locations(ca)
+        mode += f" + {os.path.basename(ca)}"
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)))
+    return mode
+
+
+# ---------------------------------------------------------------- Hilfen
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def now_str():
+    return dt.datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+
+
+def utc_to_local(iso):
+    if not iso:
+        return "unbekannt"
+    try:
+        t = dt.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        return t.astimezone().strftime("%d.%m.%Y %H:%M:%S")
+    except ValueError:
+        return iso
+
+
+def parse_playlist_id(text):
+    text = text.strip()
+    m = re.search(r"playlist[/:]([A-Za-z0-9]{22})", text)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9]{22}", text):
+        return text
+    return None
+
+
+def state_file(playlist_id):
+    return os.path.join(BASE_DIR, f"state_{playlist_id}.json")
+
+
+def diff_tracks(old, new):
+    """old/new: Listen von Track-Dicts. Liefert (hinzugefuegt, entfernt).
+    Schluessel = uri + added_at, damit Duplikate korrekt gezaehlt werden."""
+    def key(t):
+        return (t["uri"], t["added_at"])
+    old_c = collections.Counter(key(t) for t in old)
+    new_c = collections.Counter(key(t) for t in new)
+    by_key_new = {key(t): t for t in new}
+    by_key_old = {key(t): t for t in old}
+    added, removed = [], []
+    for k, n in (new_c - old_c).items():
+        added += [by_key_new[k]] * n
+    for k, n in (old_c - new_c).items():
+        removed += [by_key_old[k]] * n
+    added.sort(key=lambda t: t["added_at"] or "")
+    return added, removed
+
+
+# ---------------------------------------------------------------- Spotify
+class SpotifyError(Exception):
+    pass
+
+
+class Spotify:
+    def __init__(self, client_id):
+        self.client_id = client_id
+        self.token = load_json(TOKEN_FILE, {})
+        self.user_names = {}
+        self.lock = threading.RLock()  # Watcher + Rotation teilen sich den Token
+        self.pl_lock = threading.Lock()
+        self.pl_cache = {}  # playlist_id -> (snapshot_id, tracks)
+        self.blocked_until = load_json(LIMIT_FILE, {}).get("until", 0)
+
+    # --- OAuth (PKCE)
+    def login(self):
+        verifier = secrets.token_urlsafe(64)[:100]
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        state = secrets.token_urlsafe(16)
+        result = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if q.get("state", [""])[0] == state:
+                    result["code"] = q.get("code", [None])[0]
+                    result["error"] = q.get("error", [None])[0]
+                ok = bool(result.get("code"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                msg = "Login erfolgreich. Du kannst dieses Fenster schlie&szlig;en." if ok else "Login fehlgeschlagen."
+                self.wfile.write(f"<html><body style='font-family:sans-serif'><h2>{APP}</h2><p>{msg}</p></body></html>".encode())
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 8888), Handler)
+        server.timeout = 1
+        params = {
+            "client_id": self.client_id,
+            "response_type": "code",
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge_method": "S256",
+            "code_challenge": challenge,
+            "scope": SCOPES,
+            "state": state,
+        }
+        webbrowser.open("https://accounts.spotify.com/authorize?" + urllib.parse.urlencode(params))
+        deadline = time.time() + 180
+        while "code" not in result and time.time() < deadline:
+            server.handle_request()
+        server.server_close()
+        if not result.get("code"):
+            raise SpotifyError(f"Login abgebrochen ({result.get('error') or 'Zeitlimit'})")
+        self._token_request({
+            "grant_type": "authorization_code",
+            "code": result["code"],
+            "redirect_uri": REDIRECT_URI,
+            "client_id": self.client_id,
+            "code_verifier": verifier,
+        })
+
+    def _token_request(self, data):
+        req = urllib.request.Request(
+            "https://accounts.spotify.com/api/token",
+            data=urllib.parse.urlencode(data).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                tok = json.load(r)
+        except urllib.error.HTTPError as e:
+            raise SpotifyError(f"Token-Fehler {e.code}: {e.read().decode(errors='ignore')}")
+        if "refresh_token" not in tok and "refresh_token" in self.token:
+            tok["refresh_token"] = self.token["refresh_token"]
+        tok["expires_at"] = time.time() + tok.get("expires_in", 3600) - 60
+        self.token = tok
+        save_json(TOKEN_FILE, tok)
+
+    def logged_in(self):
+        return bool(self.token.get("refresh_token"))
+
+    def has_player_scope(self):
+        return PLAYER_SCOPE in self.token.get("scope", "")
+
+    def _access_token(self):
+        with self.lock:
+            if not self.logged_in():
+                raise SpotifyError("Nicht eingeloggt.")
+            if time.time() >= self.token.get("expires_at", 0):
+                self._token_request({
+                    "grant_type": "refresh_token",
+                    "refresh_token": self.token["refresh_token"],
+                    "client_id": self.client_id,
+                })
+            return self.token["access_token"]
+
+    # --- API
+    def blocked_msg(self):
+        t = dt.datetime.fromtimestamp(self.blocked_until).strftime("%d.%m. %H:%M")
+        return f"Spotify-Abfragelimit – Tool pausiert bis ca. {t}"
+
+    def request(self, method, url, body=None, retry=True):
+        if time.time() < self.blocked_until:  # waehrend Sperre gar nicht erst fragen
+            raise SpotifyError(self.blocked_msg())
+        if not url.startswith("http"):
+            url = API + url
+        headers = {"Authorization": "Bearer " + self._access_token()}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        elif method in ("PUT", "POST"):
+            data = b""
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw = r.read()
+                if not raw.strip():
+                    return None
+                try:
+                    return json.loads(raw)
+                except ValueError:  # z.B. Einreihen: Spotify antwortet ohne JSON
+                    return None
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry:
+                self.token["expires_at"] = 0
+                return self.request(method, url, body, retry=False)
+            if e.code == 429:
+                wait = int(e.headers.get("Retry-After", "5") or 5)
+                if retry and wait <= 30:
+                    time.sleep(wait + 1)
+                    return self.request(method, url, body, retry=False)
+                self.blocked_until = time.time() + wait + 5
+                save_json(LIMIT_FILE, {"until": self.blocked_until})
+                raise SpotifyError(self.blocked_msg())
+            raise SpotifyError(f"API-Fehler {e.code} bei {url.split('?')[0]}: {e.read().decode(errors='ignore')[:200]}")
+
+    def get(self, url):
+        return self.request("GET", url)
+
+    # --- Player
+    def player_state(self):
+        return self.request("GET", "/me/player")  # None = keine aktive Wiedergabe
+
+    def add_to_queue(self, uri, device_id=None):
+        q = {"uri": uri}
+        if device_id:
+            q["device_id"] = device_id
+        self.request("POST", "/me/player/queue?" + urllib.parse.urlencode(q))
+
+    def play_now(self, uri, device_id=None, context=None):
+        """Startet einen Song. Mit context (Playlist) so, als haette man in der Playlist
+        auf den Song geklickt -> Spotify spielt danach die Playlist weiter."""
+        url = "/me/player/play" + ("?device_id=" + device_id if device_id else "")
+        if context:
+            try:
+                self.request("PUT", url, {"context_uri": context, "offset": {"uri": uri}})
+                return
+            except SpotifyError as e:
+                if "429" in str(e) or "Abfragelimit" in str(e):
+                    raise
+                # z.B. Song steht nicht (mehr) in der Playlist -> einzeln starten
+        self.request("PUT", url, {"uris": [uri]})
+
+    def _dev(self, device_id):
+        return "?device_id=" + device_id if device_id else ""
+
+    def pause(self, device_id=None):
+        self.request("PUT", "/me/player/pause" + self._dev(device_id))
+
+    def resume(self, device_id=None):
+        self.request("PUT", "/me/player/play" + self._dev(device_id))
+
+    def next_track(self, device_id=None):
+        self.request("POST", "/me/player/next" + self._dev(device_id))
+
+    def get_queue(self):
+        """Naechste Songs (eigene Warteschlange + Kontext)."""
+        return [i for i in ((self.get("/me/player/queue") or {}).get("queue") or []) if i]
+
+    def pick_device(self):
+        devs = (self.get("/me/player/devices") or {}).get("devices", [])
+        devs.sort(key=lambda d: (not d.get("is_active"), d.get("type") != "Computer"))
+        return devs[0] if devs else None
+
+    def playlist_name(self, pid):
+        try:
+            return self.get(f"/playlists/{pid}?fields=name").get("name", pid)
+        except SpotifyError:
+            return pid
+
+    def playlist_tracks(self, pid, progress=None):
+        """Alle Eintraege der Playlist (mit Cache ueber snapshot_id)."""
+        with self.pl_lock:
+            snap = None
+            try:
+                snap = (self.get(f"/playlists/{pid}?fields=snapshot_id") or {}).get("snapshot_id")
+            except SpotifyError:
+                pass
+            cached = self.pl_cache.get(pid)
+            if snap and cached and cached[0] == snap:
+                return list(cached[1])
+            tracks = self._fetch_tracks(pid, progress)
+            if snap:
+                self.pl_cache[pid] = (snap, tracks)
+            return list(tracks)
+
+    def _fetch_tracks(self, pid, progress=None):
+        """Nutzt /items (seit Feb. 2026; /tracks ist gesperrt)."""
+        tracks = []
+        try:
+            page = self.get(f"/playlists/{pid}/items?limit=50")
+        except SpotifyError as e:
+            if "API-Fehler 403" in str(e):
+                raise SpotifyError("Kein Zugriff auf die Playlist (403): Der eingeloggte Account muss "
+                                   "Besitzer oder Mitwirkender der Playlist sein und Premium haben.")
+            raise
+        while True:
+            for entry in page.get("items", []):
+                obj = entry.get("item") or entry.get("track")
+                if not obj:
+                    continue
+                artists = obj.get("artists") or []
+                if not artists and obj.get("show"):
+                    artists = [{"name": obj["show"].get("name", "")}]
+                tracks.append({
+                    "uri": obj.get("uri") or obj.get("id") or obj.get("name", "?"),
+                    "title": obj.get("name", "?"),
+                    "artist": ", ".join(a.get("name", "") for a in artists) or "?",
+                    "album": (obj.get("album") or {}).get("name", ""),
+                    "added_at": entry.get("added_at"),
+                    "added_by": (entry.get("added_by") or {}).get("id", ""),
+                })
+            if progress:
+                progress(len(tracks), page.get("total") or len(tracks))
+            if not page.get("next"):
+                break
+            page = self.get(page["next"])
+        return tracks
+
+    def user_name(self, uid):
+        if not uid:
+            return ""
+        if uid not in self.user_names:
+            try:
+                self.user_names[uid] = self.get(f"/users/{uid}").get("display_name") or uid
+            except SpotifyError:
+                self.user_names[uid] = uid
+        return self.user_names[uid]
+
+
+# ---------------------------------------------------------------- Watcher
+class Watcher(threading.Thread):
+    def __init__(self, sp, pid, interval, out):
+        super().__init__(daemon=True)
+        self.sp, self.pid, self.interval, self.out = sp, pid, interval, out
+        self.stop_event = threading.Event()
+
+    def log(self, line, to_file=True):
+        self.out.put(line)
+        if to_file:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    def fmt(self, t):
+        s = f"{t['artist']} - {t['title']}"
+        if t["album"]:
+            s += f" [{t['album']}]"
+        who = self.sp.user_name(t["added_by"])
+        if who:
+            s += f" (von {who})"
+        return s
+
+    def run(self):
+        name = self.sp.playlist_name(self.pid)
+        sfile = state_file(self.pid)
+        old = load_json(sfile, None)
+        errors = 0
+        self.log(f"[{now_str()}] Überwachung gestartet: \"{name}\" (alle {self.interval} s)")
+        while not self.stop_event.is_set():
+            try:
+                new = self.sp.playlist_tracks(self.pid)
+                if old is None:
+                    self.log(f"[{now_str()}] Startzustand gespeichert: {len(new)} Titel")
+                else:
+                    added, removed = diff_tracks(old, new)
+                    for t in added:
+                        self.log(f"[{utc_to_local(t['added_at'])}] + HINZUGEFÜGT  {self.fmt(t)}")
+                    for t in removed:
+                        self.log(f"[{now_str()}] - ENTFERNT     {self.fmt(t)}  "
+                                 f"(war drin seit {utc_to_local(t['added_at'])})")
+                    if added or removed:
+                        self.log(f"[{now_str()}]   Playlist hat jetzt {len(new)} Titel")
+                save_json(sfile, new)
+                old = new
+                errors = 0
+            except Exception as e:  # Netzwerk weg etc. -> weiterversuchen
+                errors += 1
+                if errors <= 3 or errors % 30 == 0:
+                    self.log(f"[{now_str()}] ! Fehler: {e}")
+            wait = self.interval
+            if time.time() < self.sp.blocked_until:
+                wait = min(900, self.sp.blocked_until - time.time() + 1)
+            self.stop_event.wait(wait)
+        self.log(f"[{now_str()}] Überwachung gestoppt")
+
+    def stop(self):
+        self.stop_event.set()
+
+
+# ---------------------------------------------------------------- Rotation
+def rotation_file(playlist_id):
+    return os.path.join(BASE_DIR, f"rotation_{playlist_id}.json")
+
+
+class Rotation(threading.Thread):
+    """Sorgt dafuer, dass jeder Song der Playlist genau einmal laeuft, bevor
+    eine neue Runde beginnt. Stand wird nach jeder Aenderung gespeichert."""
+    POLL = 3            # Grundtakt; meist wird laenger gewartet (siehe step)
+    MAX_WAIT = 20       # spaetestens alle 20 s nachsehen (Handeingriffe erkennen)
+    QUEUE_BEFORE = 20   # so viele Sekunden vor Songende wird eingereiht
+    REFRESH = 120       # Playlist-Aenderungen alle 2 min pruefen (1 Abfrage dank Cache)
+    MIN_PLAY_MS = 30000 # ab 30 s (oder halber Laufzeit) gilt ein Song als gespielt
+
+    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False):
+        super().__init__(daemon=True)
+        self.sp, self.pid, self.out = sp, pid, out
+        self.skip_counts = skip_counts
+        self.start_playback = start_playback
+        self.stop_event = threading.Event()
+        self.wake = threading.Event()  # weckt den Thread sofort (Stop/Reset)
+        self.reset_requested = False
+        self.cmds = queue.Queue()      # Befehle aus der GUI (Play/Pause, Skip)
+        self.status = "startet …"
+        self.next_wait = self.POLL
+        self.last_prog = 0
+        self.last_seen = time.time()
+        self.last_playing = False
+        self.last_dur = 1
+        self.peeked = None
+        self.upcoming = None
+        self.bypass_for = None   # Song, an dessen Ende direkt gewechselt wird
+        self.peek_ok = True      # /me/player/queue verfuegbar?
+        self.sfile = rotation_file(pid)
+        self.context = f"spotify:playlist:{pid}"
+        st = load_json(self.sfile, {})
+        self.from_log = not st
+        self.round = st.get("round", 1)
+        self.played = st.get("played", [])
+        self.order = st.get("order", [])
+        self.queued_after = st.get("queued_after")
+        self.queued_uri = st.get("queued_uri")
+        self.titles = st.get("titles", {})
+        self.by_key = {}
+        self.reset_on_start = bool(st.get("reset"))
+        self.saved_cur = st.get("last_cur")  # lief beim letzten Beenden
+        # wie oft steht ein Song (von uns eingereiht) noch in Spotifys Warteschlange
+        self.pending = collections.Counter(st.get("pending", {}) if isinstance(st.get("pending"), dict) else {})
+        if self.queued_uri and not self.pending[self.queued_uri]:
+            self.pending[self.queued_uri] = 1
+        self.jumped = None  # per play_now direkt gestartet (verbraucht keinen Warteschlangen-Eintrag)
+        self.pool = []          # aktuelle Songs der Playlist (eindeutig)
+        self.cur = None
+        self.cur_counted = False
+        self.warned = None
+
+    # --- Hilfen
+    def log(self, line):
+        line = f"[{now_str()}] {line}"
+        self.out.put(("rot", line))
+        with open(ROT_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def warn_once(self, key, text):
+        if self.warned != key:
+            self.warned = key
+            self.log(text)
+
+    def name(self, uri):
+        return self.titles.get(uri, uri)
+
+    def save(self):
+        save_json(self.sfile, {
+            "round": self.round, "played": self.played, "order": self.order,
+            "queued_after": self.queued_after, "queued_uri": self.queued_uri, "last_cur": self.cur,
+            "pending": {u: n for u, n in self.pending.items() if n > 0 and u in self.pool},
+            "titles": {u: self.titles[u] for u in self.pool if u in self.titles},
+        })
+
+    def progress(self):
+        done = len([u for u in self.played if u in self.pool])
+        return f"Runde {self.round} · {done}/{len(self.pool)} gespielt"
+
+    def rebuild_from_log(self):
+        """Falls rotation_<id>.json fehlt: Stand aus rotation_log.txt rekonstruieren."""
+        try:
+            with open(ROT_LOG_FILE, encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            return False
+        start = None
+        for i in range(len(lines) - 1, -1, -1):
+            m = re.search(r"▶ Runde (\d+) beginnt", lines[i])
+            if m:
+                start, self.round = i, int(m.group(1))
+                break
+        if start is None or any("⟲ Zurückgesetzt" in l for l in lines[start + 1:]):
+            return False
+        by_title = {self.titles[u]: u for u in self.pool if u in self.titles}
+        for line in lines[start + 1:]:
+            m = re.search(r"✓ [^:]+: (.+?)   \(Runde", line)
+            if m and m.group(1) in by_title and by_title[m.group(1)] not in self.played:
+                self.played.append(by_title[m.group(1)])
+        rest = [u for u in self.pool if u not in self.played]
+        for i in range(len(rest) - 1, 0, -1):
+            j = secrets.randbelow(i + 1)
+            rest[i], rest[j] = rest[j], rest[i]
+        self.order = self.played[:] + rest
+        self.log(f"⟲ Stand aus rotation_log.txt wiederhergestellt ({self.progress()})")
+        self.save()
+        return True
+
+    @staticmethod
+    def song_key(title, artist):
+        t = re.sub(r"\s*[\(\[].*?[\)\]]|\s+-\s+.*$", "", (title or "").lower()).strip()
+        return t, (artist or "").lower().split(",")[0].strip()
+
+    def norm(self, item):
+        """Spotify spielt manchmal eine Ersatz-Version (anderes Land, Musikvideo, Remaster)
+        mit anderer ID. Auf die ID in der Playlist zurueckfuehren."""
+        uri = item.get("uri")
+        if uri in self.pool:
+            return uri
+        linked = (item.get("linked_from") or {}).get("uri")
+        if linked in self.pool:
+            return linked
+        artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+        return self.by_key.get(self.song_key(item.get("name"), artists), uri)
+
+    # --- Logik
+    def refresh(self):
+        def prog(n, total):
+            self.status = f"lade Playlist … {n}/{total}"
+        tracks = self.sp.playlist_tracks(self.pid, prog)
+        pool, seen = [], set()
+        for t in tracks:
+            if t["uri"].startswith("spotify:") and t["uri"] not in seen:
+                seen.add(t["uri"])
+                pool.append(t["uri"])
+                self.titles[t["uri"]] = f"{t['artist']} - {t['title']}"
+                self.by_key[self.song_key(t["title"], t["artist"])] = t["uri"]
+        had_state = bool(self.order)
+        new = [u for u in pool if u not in self.order]
+        gone = [u for u in self.order if u not in seen]
+        self.pool = pool
+        self.order = [u for u in self.order if u in seen]
+        for u in new:  # neue Songs zufaellig in die offene Reihenfolge
+            self.order.insert(secrets.randbelow(len(self.order) + 1), u)
+        if new and had_state:
+            for u in new:
+                self.log(f"＋ neu im Topf: {self.name(u)}")
+        for u in gone:
+            if u in self.played:
+                self.played.remove(u)
+            self.log(f"－ aus Playlist entfernt, fällt raus: {self.name(u)}")
+        self.check_round_done()
+        self.save()
+
+    def new_round(self, announce=True):
+        if announce:
+            self.log(f"■ Runde {self.round} abgeschlossen – alle {len(self.pool)} Songs liefen")
+        self.round += 1
+        self.played = []
+        self.order = self.pool[:]
+        for i in range(len(self.order) - 1, 0, -1):  # Fisher-Yates
+            j = secrets.randbelow(i + 1)
+            self.order[i], self.order[j] = self.order[j], self.order[i]
+        self.log(f"▶ Runde {self.round} beginnt ({len(self.pool)} Songs, neu gemischt)")
+        self.save()
+
+    def check_round_done(self):
+        if self.pool and all(u in self.played for u in self.pool):
+            self.new_round()
+
+    def mark_played(self, uri, how="gespielt"):
+        if uri in self.pool and uri not in self.played:
+            self.played.append(uri)
+            self.log(f"✓ {how}: {self.name(uri)}   ({self.progress()})")
+            self.check_round_done()
+            self.save()
+
+    def pick_next(self, exclude=None):
+        ex = exclude if isinstance(exclude, (set, list, tuple)) else {exclude}
+        rest = [u for u in self.order if u not in self.played and u not in ex and u in self.pool]
+        if rest:
+            return rest[0]
+        if any(u not in self.played and u != self.cur for u in self.pool):
+            return None  # es gibt noch offene Songs, sie sind nur alle ausgeschlossen
+        # nur noch der aktuelle Song offen -> zufaelliger Start der naechsten Runde
+        cand = [u for u in self.pool if u not in ex]
+        return cand[secrets.randbelow(len(cand))] if cand else None
+
+    def step(self):
+        self.next_wait = self.POLL
+        st = self.sp.player_state()
+        item = (st or {}).get("item")
+        if not item:
+            if self.start_playback:
+                dev = self.sp.pick_device()
+                if not dev:
+                    self.warn_once("nodev", "⚠ Kein Spotify-Gerät gefunden – Spotify öffnen")
+                    self.status = f"{self.progress()} · warte auf Spotify"
+                    return
+                try:  # keinen Song nehmen, der noch (z.B. von gestern) in der Warteschlange steht
+                    waiting = {self.norm(i) for i in self.sp.get_queue()}
+                except SpotifyError:
+                    waiting = set()
+                nxt = self.pick_next(exclude=waiting) or self.pick_next()
+                if nxt:
+                    self.jumped = nxt
+                    self.sp.play_now(nxt, dev.get("id"), self.context)
+                    self.queued_after, self.queued_uri = None, nxt
+                    self.save()
+                    self.log(f"▶ Wiedergabe gestartet auf \"{dev.get('name')}\": {self.name(nxt)}")
+                    self.start_playback = False
+                return
+            self.warn_once("idle", "… keine Wiedergabe – übernehme, sobald in Spotify etwas läuft")
+            self.status = f"{self.progress()} · wartet auf Wiedergabe"
+            self.next_wait = 15
+            return
+        self.start_playback = False
+        self.warned = None
+        uri = self.norm(item)
+        prog = st.get("progress_ms") or 0
+        dur = item.get("duration_ms") or 1
+        playing = st.get("is_playing")
+        dev_id = (st.get("device") or {}).get("id")
+
+        restarted = uri == self.cur and prog + 5000 < self.last_prog  # gleicher Song nochmal
+        # wie weit lief der vorige Song wirklich? (letzter Stand + Zeit seitdem)
+        prev_est = self.last_prog + ((time.time() - self.last_seen) * 1000 if self.last_playing else 0)
+        prev_dur = self.last_dur
+        self.last_prog, self.last_seen, self.last_playing, self.last_dur = prog, time.time(), playing, dur
+        if restarted:
+            self.queued_after = None
+        if uri != self.cur or restarted:  # Songwechsel
+            self.peeked = None
+            self.upcoming = None
+            if self.cur and not self.cur_counted and self.cur in self.pool and self.cur not in self.played:
+                if prev_est >= min(self.MIN_PLAY_MS, prev_dur // 2):
+                    self.mark_played(self.cur)  # lief lang genug, nur zwischen zwei Abfragen
+                elif self.skip_counts:
+                    self.mark_played(self.cur, "übersprungen (zählt)")
+                else:
+                    self.log(f"↷ übersprungen, kommt später nochmal: {self.name(self.cur)}")
+            if uri not in self.pool:
+                arts = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
+                self.log(f"♪ läuft, aber nicht in der Playlist erkannt: {arts} - {item.get('name')} ({uri})")
+            if uri == self.jumped:
+                self.jumped = None
+            elif self.pending[uri] > 0:
+                self.pending[uri] -= 1  # Eintrag aus der Warteschlange verbraucht
+            was_queued = uri == self.queued_uri
+            # Tool frisch gestartet: nur den Song, der beim Beenden lief, zu Ende laufen lassen
+            first_seen = self.cur is None and uri == self.saved_cur
+            self.cur, self.cur_counted = uri, uri in self.played
+            if not was_queued and not first_seen and uri in self.pool and uri in self.played:
+                nxt = self.pick_next(exclude=uri)
+                if nxt:
+                    self.log(f"↷ lief in Runde {self.round} schon – überspringe: {self.name(uri)}")
+                    self.jumped = nxt
+                    self.sp.play_now(nxt, dev_id, self.context)
+                    self.queued_after, self.queued_uri = None, nxt
+                    self.save()
+                    return
+            self.save()
+            if was_queued:
+                self.queued_uri = None
+                if uri not in self.pool:  # wurde inzwischen aus der Playlist geloescht
+                    nxt = self.pick_next(exclude=uri)
+                    if nxt:
+                        self.log(f"↷ eingereihter Song nicht mehr in Playlist – springe zu {self.name(nxt)}")
+                        self.jumped = nxt
+                        self.sp.play_now(nxt, dev_id, self.context)
+                        self.queued_after, self.queued_uri = None, nxt
+                        self.save()
+                        return
+                self.save()
+
+        if not self.cur_counted and uri in self.pool and prog >= min(self.MIN_PLAY_MS, dur // 2):
+            self.cur_counted = True
+            self.mark_played(uri)
+
+        remaining = dur - prog
+        # Vorschau: kommt als Naechstes ein Song, der in dieser Runde schon lief?
+        phase = ("final" if remaining <= 2500 else "spät" if remaining <= 6000 else
+                 "früh" if remaining <= self.QUEUE_BEFORE * 1000 else "start")
+        if playing and self.peek_ok and self.peeked != (uri, phase):
+            self.peeked = (uri, phase)  # nur 3x pro Song in die Warteschlange schauen
+            try:
+                upcoming = [self.norm(i) for i in self.sp.get_queue()]
+                self.upcoming = upcoming
+                nxt_up = upcoming[0] if upcoming else None
+                bad = nxt_up and nxt_up in self.pool and nxt_up in self.played
+                self.bypass_for = uri if bad else None
+            except SpotifyError as e:
+                self.peek_ok = False
+                self.upcoming = None
+                self.log(f"⚠ Warteschlange nicht lesbar ({e}) – Vorschau aus, nur Sofort-Skip aktiv")
+        if playing and self.bypass_for == uri and remaining <= 1500:
+            # einen Song waehlen, der NICHT schon in der Warteschlange steht (sonst entsteht ein Doppel)
+            nxt = self.pick_next(exclude={uri, *(self.upcoming or [])}) or self.pick_next(exclude=uri)
+            if nxt:
+                self.bypass_for = None
+                self.queued_after, self.queued_uri = uri, nxt
+                self.jumped = nxt
+                self.sp.play_now(nxt, dev_id, self.context)
+                self.save()
+                self.log(f"⤼ Nächster Song in der Warteschlange lief schon – direkt gewechselt zu: {self.name(nxt)}")
+                return
+
+        # Naechsten Song sofort bereitstellen (nicht erst kurz vor Ende) -> manuelles Skippen landet richtig
+        if playing and self.queued_after != uri:
+            up = self.upcoming if self.peek_ok else None
+            nxt_up = up[0] if up else None
+            nxt = self.pick_next(exclude=uri)  # eigene Zufallsreihenfolge hat Vorrang
+            if nxt and nxt_up == nxt:
+                self.queued_after, self.queued_uri = uri, nxt  # steht schon als Naechstes drin
+                self.save()
+                self.log(f"→ kommt als Nächstes (stand schon in der Warteschlange): {self.name(nxt)}")
+            else:
+                if nxt and up and nxt in up and self.pending[nxt] > 0:
+                    # haben wir selbst schon eingereiht (steht nur hinter fremden Songs) -> kein Doppel
+                    self.queued_after = uri
+                    self.save()
+                elif nxt:
+                    if not (up and nxt in up):
+                        self.pending[nxt] = 0  # steht nicht (mehr) drin, z.B. Warteschlange geleert
+                    self.sp.add_to_queue(nxt, dev_id)
+                    self.pending[nxt] += 1
+                    self.queued_after, self.queued_uri = uri, nxt
+                    self.save()
+                    self.log(f"→ als Nächstes eingereiht: {self.name(nxt)}")
+
+        # sparsam abfragen: bis kurz vors Ende schlafen, nur am Songwechsel sekundengenau
+        if not playing:
+            self.next_wait = 15
+        elif remaining > (self.QUEUE_BEFORE + 1) * 1000:
+            self.next_wait = min(self.MAX_WAIT, (remaining - self.QUEUE_BEFORE * 1000) / 1000)
+        elif remaining > 6000:
+            self.next_wait = max(1, (remaining - 5500) / 1000)
+        else:
+            self.next_wait = 1
+        if playing and prog < 15000:
+            self.next_wait = min(self.next_wait, 5)  # nach Songwechsel etwas oefter schauen
+        now = item.get("name", "?")
+        self.status = f"{self.progress()} · {'läuft' if playing else 'pausiert'}: {now}"
+
+    def run(self):
+        last_refresh = 0
+        errors = 0
+        while not self.stop_event.is_set():
+            try:
+                if time.time() - last_refresh > self.REFRESH:
+                    first = last_refresh == 0
+                    if first:
+                        self.log("Rotation startet – lade Playlist …")
+                    self.refresh()
+                    last_refresh = time.time()
+                    if first:
+                        if self.from_log and self.rebuild_from_log():
+                            pass
+                        elif not self.order or not any(u in self.pool for u in self.order):
+                            self.round = max(0, self.round - 1)
+                            self.new_round(announce=False)
+                        if self.reset_on_start:
+                            self.reset_on_start = False
+                            self.reset_requested = True
+                        else:
+                            self.log(f"Rotation aktiv: {self.progress()}")
+                if self.reset_requested:
+                    self.reset_requested = False
+                    self.log("⟲ Zurückgesetzt – alles neu ab Runde 1")
+                    self.queued_after = self.queued_uri = None
+                    self.bypass_for = self.peeked = None
+                    self.cur_counted = True  # laufenden Song nicht in die neue Runde 1 zaehlen
+                    self.round = 0
+                    self.new_round(announce=False)
+                while not self.cmds.empty():
+                    self.handle_cmd(self.cmds.get())
+                    self.next_wait = 2
+                self.step()
+                errors = 0
+            except Exception as e:
+                errors += 1
+                if errors <= 3 or errors % 50 == 0:
+                    self.log(f"! Fehler: {e}")
+                self.status = f"Fehler: {str(e)[:70]}"
+                self.next_wait = min(300, self.POLL * 2 ** min(errors, 7))  # nicht hämmern
+                if time.time() < self.sp.blocked_until:
+                    self.next_wait = min(900, self.sp.blocked_until - time.time() + 1)
+            self.wake.wait(self.next_wait)
+            self.wake.clear()
+        self.log("Rotation gestoppt")
+        self.status = "aus"
+
+    def stop(self):
+        self.stop_event.set()
+        self.wake.set()
+
+    def request_reset(self):
+        self.reset_requested = True
+        self.wake.set()
+
+    def request_cmd(self, cmd):
+        self.cmds.put(cmd)
+        self.wake.set()
+
+    def handle_cmd(self, cmd):
+        st = self.sp.player_state()
+        item = (st or {}).get("item")
+        dev_id = (st or {}).get("device", {}).get("id") if st else None
+        if cmd == "playpause":
+            if not item:
+                self.start_playback = True  # step() startet die Wiedergabe mit dem naechsten Song
+            elif st.get("is_playing"):
+                self.sp.pause(dev_id)
+                self.log("⏸ Pause (über Tool)")
+            else:
+                self.sp.resume(dev_id)
+                self.log("▶ Weiter (über Tool)")
+            return
+        if cmd == "skip":
+            if not item:
+                return
+            uri = self.norm(item)
+            if uri == self.cur and not self.cur_counted and uri in self.pool and uri not in self.played:
+                if self.skip_counts:
+                    self.mark_played(uri, "übersprungen (zählt)")
+                else:
+                    self.log(f"↷ per Skip übersprungen, kommt später nochmal: {self.name(uri)}")
+                self.cur_counted = True  # beim Songwechsel nicht nochmal werten
+            up = self.upcoming or []
+            ours_next = (self.queued_after == uri and self.queued_uri and self.bypass_for != uri
+                         and (not up or up[0] == self.queued_uri))
+            if ours_next:
+                self.sp.next_track(dev_id)  # spielt unseren eingereihten Song (kein Doppel)
+                self.log(f"⏭ Skip (über Tool) → {self.name(self.queued_uri)}")
+            else:
+                nxt = self.pick_next(exclude={uri, *up}) or self.pick_next(exclude=uri)
+                if nxt:
+                    self.jumped = nxt
+                    self.sp.play_now(nxt, dev_id, self.context)
+                    self.queued_after, self.queued_uri = uri, nxt
+                    self.save()
+                    self.log(f"⏭ Skip (über Tool) → {self.name(nxt)}")
+
+
+
+# ---------------------------------------------------------------- GUI
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"{APP} v{APP_VERSION}")
+        self.geometry("1150x680")
+        self.minsize(600, 380)
+        self.cfg = load_json(CONFIG_FILE, {})
+        self.out = queue.Queue()
+        self.watcher = None
+        self.rotation = None
+        self._sp = None
+
+        frm = ttk.Frame(self, padding=8)
+        frm.pack(fill="x")
+        ttk.Label(frm, text="Client ID:").grid(row=0, column=0, sticky="w")
+        self.client_var = tk.StringVar(value=self.cfg.get("client_id", ""))
+        ttk.Entry(frm, textvariable=self.client_var, width=45).grid(row=0, column=1, sticky="we", padx=4)
+        self.login_btn = ttk.Button(frm, text="Bei Spotify einloggen", command=self.do_login)
+        self.login_btn.grid(row=0, column=2, padx=4)
+
+        ttk.Label(frm, text="Playlist-Link:").grid(row=1, column=0, sticky="w", pady=4)
+        self.pl_var = tk.StringVar(value=self.cfg.get("playlist", ""))
+        ttk.Entry(frm, textvariable=self.pl_var, width=45).grid(row=1, column=1, sticky="we", padx=4)
+        iv = ttk.Frame(frm)
+        iv.grid(row=1, column=2, sticky="w")
+        ttk.Label(iv, text="Intervall (s):").pack(side="left")
+        self.int_var = tk.StringVar(value=str(self.cfg.get("interval", 60)))
+        ttk.Spinbox(iv, from_=15, to=3600, increment=15, textvariable=self.int_var, width=6).pack(side="left", padx=4)
+        frm.columnconfigure(1, weight=1)
+
+        bar = ttk.Frame(self, padding=(8, 0))
+        bar.pack(fill="x")
+        self.start_btn = ttk.Button(bar, text="▶ Start", command=self.toggle)
+        self.start_btn.pack(side="left")
+        ttk.Button(bar, text="Log-Ordner öffnen", command=lambda: os.startfile(BASE_DIR) if hasattr(os, "startfile") else None).pack(side="left", padx=6)
+        ttk.Button(bar, text="Verbindung prüfen", command=self.diagnose).pack(side="left", padx=(0, 6))
+        self.upd_btn = ttk.Button(bar, text="Nach Updates suchen", command=lambda: self.check_updates(manual=True))
+        self.upd_btn.pack(side="left", padx=(0, 6))
+        self.tray_btn = ttk.Button(bar, text="Ins Tray", command=self.hide_to_tray)
+        self.tray_btn.pack(side="left")
+        self.status = ttk.Label(bar, text="")
+        self.status.pack(side="right")
+
+        opts = ttk.Frame(self, padding=(8, 6, 8, 0))
+        opts.pack(fill="x")
+        self.auto_var = tk.BooleanVar(value=autostart_get())
+        ttk.Checkbutton(opts, text="Mit Windows starten",
+                        variable=self.auto_var, command=self.toggle_autostart).pack(side="left")
+        self.start_tray_var = tk.BooleanVar(value=self.cfg.get("start_in_tray", True))
+        ttk.Checkbutton(opts, text="…dabei im Tray starten (sonst Fenster offen)",
+                        variable=self.start_tray_var, command=self.save_cfg).pack(side="left", padx=(4, 12))
+        self.close_tray_var = tk.BooleanVar(value=self.cfg.get("close_to_tray", True))
+        ttk.Checkbutton(opts, text="Schließen/Minimieren → ins Tray",
+                        variable=self.close_tray_var, command=self.save_cfg).pack(side="left", padx=12)
+
+        rot = ttk.LabelFrame(self, text="Rotation – jeder Song genau einmal, dann neu gemischt", padding=6)
+        rot.pack(fill="x", padx=8, pady=(8, 0))
+        self.rot_btn = ttk.Button(rot, text="▶ Rotation starten", command=self.toggle_rotation)
+        self.rot_btn.pack(side="left")
+        ttk.Button(rot, text="⏯ Play/Pause", width=12, command=lambda: self.player_cmd("playpause")).pack(side="left", padx=(8, 2))
+        ttk.Button(rot, text="⏭ Skip", width=8, command=lambda: self.player_cmd("skip")).pack(side="left", padx=(2, 8))
+        self.skip_var = tk.BooleanVar(value=self.cfg.get("skip_counts", False))
+        ttk.Checkbutton(rot, text="Übersprungene zählen als gespielt", variable=self.skip_var,
+                        command=self.on_skip_changed).pack(side="left", padx=10)
+        ttk.Label(rot, text="Zählt als gespielt nach").pack(side="left")
+        self.minplay_var = tk.StringVar(value=str(self.cfg.get("min_play_s", 30)))
+        mp = ttk.Spinbox(rot, from_=5, to=300, increment=5, textvariable=self.minplay_var, width=4,
+                         command=self.on_minplay_changed)
+        mp.pack(side="left", padx=(4, 2))
+        mp.bind("<FocusOut>", lambda e: self.on_minplay_changed())
+        mp.bind("<Return>", lambda e: self.on_minplay_changed())
+        ttk.Label(rot, text="s").pack(side="left", padx=(0, 10))
+        ttk.Button(rot, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
+        self.rot_status = ttk.Label(rot, text="aus")
+        self.rot_status.pack(side="left", padx=10)
+
+        paned = ttk.PanedWindow(self, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=8, pady=8)
+        tabs = ttk.Notebook(paned)
+        paned.add(tabs, weight=3)
+
+        side = ttk.Frame(paned)
+        paned.add(side, weight=1)
+        self.side_head = ttk.Label(side, text="Diese Runde gespielt", font=("Segoe UI", 9, "bold"))
+        self.side_head.pack(anchor="w", pady=(0, 4))
+        lb_frame = ttk.Frame(side)
+        lb_frame.pack(fill="both", expand=True)
+        self.played_list = tk.Listbox(lb_frame, font=("Segoe UI", 9), activestyle="none")
+        sb = ttk.Scrollbar(lb_frame, orient="vertical", command=self.played_list.yview)
+        self.played_list.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.played_list.pack(side="left", fill="both", expand=True)
+        self._played_sig = None
+        self.texts = {}
+        for key, title, path in (("pl", "Playlist-Änderungen", LOG_FILE), ("rot", "Rotation (gespielt)", ROT_LOG_FILE)):
+            t = scrolledtext.ScrolledText(tabs, font=("Consolas", 10), state="disabled", wrap="none")
+            t.tag_config("add", foreground="#1a7f37")
+            t.tag_config("del", foreground="#c62828")
+            t.tag_config("err", foreground="#b26a00")
+            t.tag_config("round", foreground="#3949ab")
+            tabs.add(t, text=title)
+            self.texts[key] = t
+            try:  # letzte Zeilen der Logdatei anzeigen
+                with open(path, encoding="utf-8") as f:
+                    for line in f.readlines()[-200:]:
+                        self.append(line.rstrip("\n"), key)
+            except OSError:
+                pass
+
+        self.cmds = queue.Queue()  # Befehle aus dem Tray-Thread
+        self.tray = None
+        self.start_tray()
+        if not self.tray:
+            self.tray_btn.config(state="disabled")
+
+        self.update_status()
+        self.after(300, self.poll_queue)
+        self.after(4000, lambda: self.check_updates(manual=False))  # beim Start still pruefen
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.bind("<Unmap>", self.on_unmap)
+
+        from_autostart = "--tray" in sys.argv
+        if (from_autostart or self.cfg.get("autostart")) and self.client_var.get() \
+                and self.pl_var.get() and os.path.exists(TOKEN_FILE):
+            self.after(500, self.toggle)
+        if self.cfg.get("rotation_on") and self.client_var.get() and self.pl_var.get() \
+                and os.path.exists(TOKEN_FILE):
+            self.after(800, lambda: self.toggle_rotation(manual=False))
+        if from_autostart and self.tray and self.cfg.get("start_in_tray", True):
+            self.after(50, self.hide_to_tray)
+
+    # --- Tray
+    def start_tray(self):
+        try:
+            import pystray
+        except ImportError:
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem("Öffnen", lambda i, it: self.cmds.put("show"), default=True),
+            pystray.MenuItem(lambda it: "Stop" if self.watcher else "Start", lambda i, it: self.cmds.put("toggle")),
+            pystray.MenuItem("Beenden", lambda i, it: self.cmds.put("quit")),
+        )
+        self.tray = pystray.Icon(APP, make_tray_image(), APP, menu)
+        threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def hide_to_tray(self):
+        if self.tray:
+            self.withdraw()
+
+    def show_window(self):
+        self.deiconify()
+        self.state("normal")
+        self.lift()
+        self.focus_force()
+
+    def on_unmap(self, event):
+        if event.widget is self and self.tray and self.close_tray_var.get() and self.state() == "iconic":
+            self.after(10, self.withdraw)
+
+    def toggle_autostart(self):
+        try:
+            autostart_set(self.auto_var.get())
+        except Exception as e:
+            self.auto_var.set(autostart_get())
+            messagebox.showerror(APP, f"Autostart konnte nicht gesetzt werden:\n{e}")
+
+    def append(self, line, key="pl"):
+        tag = ("add" if ("+ HINZUGEFÜGT" in line or "✓" in line) else
+               "del" if ("- ENTFERNT" in line or "↷" in line) else
+               "err" if ("! Fehler" in line or "⚠" in line) else
+               "round" if ("Runde" in line and ("▶" in line or "■" in line)) else None)
+        t = self.texts[key]
+        t.configure(state="normal")
+        t.insert("end", line + "\n", tag)
+        if int(t.index("end-1c").split(".")[0]) > 2000:
+            t.delete("1.0", "500.0")
+        t.see("end")
+        t.configure(state="disabled")
+
+    # --- Spotify-Instanz (eine fuer alles, wegen Token-Refresh)
+    def get_sp(self):
+        cid = self.client_var.get().strip()
+        if not self._sp or self._sp.client_id != cid:
+            self._sp = Spotify(cid)
+        return self._sp
+
+    # --- Seitenleiste: schon gespielte Songs dieser Runde
+    def update_played_list(self):
+        r = self.rotation
+        if r:
+            rnd, played, titles, pool = r.round, list(r.played), r.titles, r.pool
+        else:
+            pid = parse_playlist_id(self.pl_var.get())
+            path = rotation_file(pid) if pid else None
+            try:
+                mt = os.path.getmtime(path) if path else None
+            except OSError:
+                mt = None
+            if self._played_sig and self._played_sig[-1] == (path, mt):
+                return  # Datei unveraendert -> nichts neu lesen
+            st = load_json(path, {}) if mt else {}
+            rnd, played, titles, pool = st.get("round"), st.get("played", []), st.get("titles", {}), None
+        sig = (rnd, len(played), played[-1] if played else None, len(pool) if pool else None,
+               None if r else (path, mt))
+        if sig == self._played_sig:
+            return
+        self._played_sig = sig
+        total = f"/{len(pool)}" if pool else ""
+        self.side_head.config(text=f"Runde {rnd} – gespielt: {len(played)}{total}" if rnd else "Diese Runde gespielt")
+        top = self.played_list.yview()[0]
+        self.played_list.delete(0, "end")
+        for i, u in enumerate(reversed(played)):
+            self.played_list.insert("end", f"{len(played) - i:>4}. {titles.get(u, u)}")
+        if top > 0:  # Scrollposition behalten, wenn man gerade weiter unten schaut
+            self.played_list.yview_moveto(top)
+
+    # --- Updates
+    def check_updates(self, manual):
+        self.upd_btn.config(state="disabled")
+
+        def work():
+            try:
+                info = check_for_update()
+                self.cmds.put(("update_found", info, manual))
+            except Exception as e:
+                self.cmds.put(("update_error", str(e), manual))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_update_result(self, kind, info, manual):
+        self.upd_btn.config(state="normal")
+        if kind == "update_error":
+            if manual:
+                messagebox.showerror(APP, f"Update-Prüfung fehlgeschlagen:\n{info}")
+            return
+        if not info:
+            if manual:
+                messagebox.showinfo(APP, f"Du hast die neueste Version (v{APP_VERSION}).")
+            return
+        ver, url, size, notes = info
+        self.upd_btn.config(text=f"⬆ Update v{ver} verfügbar")
+        if not manual and self.state() == "withdrawn":
+            return  # im Tray nicht stoeren - Button zeigt das Update an
+        text = f"Neue Version v{ver} verfügbar (installiert: v{APP_VERSION})."
+        if notes:
+            text += "\n\n" + notes[:600]
+        if not messagebox.askyesno(APP, text + "\n\nJetzt aktualisieren? Das Tool startet danach neu."):
+            return
+        self.upd_btn.config(state="disabled", text="Lade Update …")
+
+        def work():
+            try:
+                download_and_install(url, size, lambda g, t: self.cmds.put(("update_progress", g, t)))
+                self.cmds.put(("update_ready",))
+            except Exception as e:
+                self.cmds.put(("update_error", str(e), True))
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- Diagnose
+    def diagnose(self):
+        sp, pid = self.get_sp(), parse_playlist_id(self.pl_var.get())
+
+        def say(t):
+            self.out.put(f"[{now_str()}] [Prüfung] {t}")
+
+        def work():
+            say(f"Client ID: {sp.client_id[:6]}…  Rechte im Login: {sp.token.get('scope', '(keine)')}")
+            try:
+                me = sp.get("/me") or {}
+                say(f"Eingeloggt als: {me.get('display_name')} (ID {me.get('id')}), "
+                    f"Abo: {me.get('product', 'unbekannt')}")
+            except Exception as e:
+                say(f"/me FEHLER: {e}")
+                me = {}
+            if not pid:
+                say("Kein gültiger Playlist-Link eingetragen.")
+                return
+            try:
+                pl = sp.get(f"/playlists/{pid}?fields=name,owner(id,display_name),collaborative,public") or {}
+                owner = (pl.get("owner") or {}).get("id")
+                say(f"Playlist: \"{pl.get('name')}\", Besitzer-ID {owner}, öffentlich={pl.get('public')}, "
+                    f"gemeinsam={pl.get('collaborative')}"
+                    + ("  -> Besitzer = eingeloggter Account ✔" if owner and owner == me.get("id") else
+                       "  -> Besitzer ist NICHT der eingeloggte Account!"))
+            except Exception as e:
+                say(f"Playlist-Infos FEHLER: {e}")
+            try:
+                page = sp.get(f"/playlists/{pid}/items?limit=1") or {}
+                say(f"Songs abrufen: OK ✔ ({page.get('total')} Einträge)")
+            except Exception as e:
+                say(f"Songs abrufen FEHLER: {e}")
+            try:
+                st = sp.player_state()
+                say("Player: " + (f"aktiv auf \"{(st.get('device') or {}).get('name')}\" ✔" if st else
+                                  "keine aktive Wiedergabe (ok, wenn gerade nichts läuft)"))
+            except Exception as e:
+                say(f"Player FEHLER: {e}")
+            say("Prüfung fertig.")
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- Rotation
+    def toggle_rotation(self, manual=True):
+        if self.rotation:
+            self.rotation.stop()
+            self.rotation = None
+            self.rot_btn.config(text="▶ Rotation starten")
+            if manual:
+                self.cfg["rotation_on"] = False
+                self.save_cfg()
+            return
+        pid = parse_playlist_id(self.pl_var.get())
+        sp = self.get_sp()
+        if not pid or not sp.logged_in():
+            messagebox.showwarning(APP, "Bitte zuerst einloggen und einen gültigen Playlist-Link eintragen.")
+            return
+        if not sp.has_player_scope():
+            messagebox.showwarning(APP, "Für die Rotation braucht das Tool zusätzliche Rechte.\n"
+                                        "Bitte einmal neu auf „Bei Spotify einloggen“ klicken.")
+            return
+        self.cfg["rotation_on"] = True
+        self.save_cfg()
+        self.rotation = Rotation(sp, pid, self.out, self.skip_var.get(), start_playback=manual)
+        self.rotation.MIN_PLAY_MS = self.min_play_s() * 1000
+        self.rotation.start()
+        self.rot_btn.config(text="■ Rotation stoppen")
+
+    def min_play_s(self):
+        try:
+            return min(300, max(5, int(self.minplay_var.get())))
+        except (ValueError, AttributeError):
+            return 30
+
+    def on_minplay_changed(self):
+        if self.rotation:
+            self.rotation.MIN_PLAY_MS = self.min_play_s() * 1000
+        self.save_cfg()
+
+    def player_cmd(self, cmd):
+        if self.rotation:
+            self.rotation.request_cmd(cmd)
+            return
+        sp = self.get_sp()  # ohne Rotation: direkt an Spotify
+
+        def work():
+            try:
+                st = sp.player_state()
+                dev = (st or {}).get("device", {}).get("id") if st else None
+                if cmd == "skip":
+                    sp.next_track(dev)
+                elif st and st.get("is_playing"):
+                    sp.pause(dev)
+                else:
+                    if not dev:
+                        d = sp.pick_device()
+                        dev = d.get("id") if d else None
+                    sp.resume(dev)
+            except Exception as e:
+                self.out.put(("rot", f"[{now_str()}] ! Fehler: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_skip_changed(self):
+        if self.rotation:
+            self.rotation.skip_counts = self.skip_var.get()
+        self.save_cfg()
+
+    def reset_rotation(self):
+        if not messagebox.askyesno(APP, "Aktuelle Runde verwerfen und neu gemischt von vorne beginnen?"):
+            return
+        if self.rotation:
+            self.rotation.request_reset()
+        else:
+            pid = parse_playlist_id(self.pl_var.get())
+            if pid:
+                # leeren Stand speichern (nicht loeschen, sonst wird aus dem Log wiederhergestellt)
+                save_json(rotation_file(pid), {"round": 0, "played": [], "order": [], "reset": True})
+                line = f"[{now_str()}] ⟲ Zurückgesetzt – beginnt beim nächsten Start mit Runde 1"
+                self.out.put(("rot", line))
+                with open(ROT_LOG_FILE, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+        self._played_sig = None
+
+    def poll_queue(self):
+        while not self.out.empty():
+            msg = self.out.get()
+            if isinstance(msg, tuple):
+                self.append(msg[1], msg[0])
+            else:
+                self.append(msg)
+        if self.rotation:
+            self.rot_status.config(text=self.rotation.status)
+        else:
+            self.rot_status.config(text="aus")
+        self.update_played_list()
+        while not self.cmds.empty():
+            cmd = self.cmds.get()
+            if isinstance(cmd, tuple):
+                if cmd[0] in ("update_found", "update_error"):
+                    self.on_update_result(cmd[0], cmd[1], cmd[2])
+                elif cmd[0] == "update_progress":
+                    g, t = cmd[1], cmd[2]
+                    self.upd_btn.config(text=f"Lade Update … {g * 100 // t if t else 0} %")
+                elif cmd[0] == "update_ready":
+                    self.out.put(("rot", f"[{now_str()}] ⬆ Update installiert – Tool startet neu"))
+                    self.quit_app()
+                continue
+            if cmd == "show":
+                self.show_window()
+            elif cmd == "toggle":
+                self.toggle()
+            elif cmd == "quit":
+                self.quit_app()
+        self.after(300, self.poll_queue)
+
+    def save_cfg(self):
+        self.cfg.update(client_id=self.client_var.get().strip(), playlist=self.pl_var.get().strip(),
+                        interval=self.interval(), close_to_tray=self.close_tray_var.get(),
+                        skip_counts=self.skip_var.get() if hasattr(self, "skip_var") else False,
+                        min_play_s=self.min_play_s(),
+                        start_in_tray=self.start_tray_var.get() if hasattr(self, "start_tray_var") else True)
+        save_json(CONFIG_FILE, self.cfg)
+
+    def interval(self):
+        try:
+            return max(15, int(self.int_var.get()))
+        except ValueError:
+            return 60
+
+    def update_status(self):
+        sp = self.get_sp()
+        self.status.config(text="✔ eingeloggt" if sp.logged_in() else "nicht eingeloggt")
+
+    def do_login(self):
+        cid = self.client_var.get().strip()
+        if not cid:
+            messagebox.showwarning(APP, "Bitte zuerst die Client ID eintragen.")
+            return
+        self.save_cfg()
+        self.login_btn.config(state="disabled")
+        self.status.config(text="Browser-Login läuft …")
+
+        sp = self.get_sp()
+
+        def work():
+            try:
+                sp.login()
+                self.out.put(f"[{now_str()}] Login erfolgreich")
+            except Exception as e:
+                self.out.put(f"[{now_str()}] ! Fehler: {e}")
+            self.after(0, lambda: (self.login_btn.config(state="normal"), self.update_status()))
+        threading.Thread(target=work, daemon=True).start()
+
+    def toggle(self):
+        if self.watcher:
+            self.watcher.stop()
+            self.watcher = None
+            self.start_btn.config(text="▶ Start")
+            return
+        pid = parse_playlist_id(self.pl_var.get())
+        if not pid:
+            messagebox.showwarning(APP, "Ungültiger Playlist-Link.\nIn Spotify: Playlist → Teilen → Link kopieren.")
+            return
+        sp = self.get_sp()
+        if not sp.logged_in():
+            messagebox.showwarning(APP, "Bitte zuerst einloggen.")
+            return
+        self.save_cfg()
+        self.watcher = Watcher(sp, pid, self.interval(), self.out)
+        self.watcher.start()
+        self.start_btn.config(text="■ Stop")
+
+    def on_close(self):
+        if self.tray and self.close_tray_var.get():
+            self.hide_to_tray()
+        else:
+            self.quit_app()
+
+    def quit_app(self):
+        if self.watcher:
+            self.watcher.stop()
+        if self.rotation:
+            self.rotation.stop()
+        if self.tray:
+            self.tray.stop()
+        self.destroy()
+
+
+def single_instance():
+    """Verhindert, dass das Tool doppelt laeuft (sonst wird alles doppelt eingereiht)."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 47391))
+        s.listen(1)
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+if __name__ == "__main__":
+    _instance_lock = single_instance()
+    if not _instance_lock:
+        msg = f"{APP} läuft bereits (siehe Tray-Symbol unten rechts)."
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, msg, APP, 0x40)
+        except Exception:
+            print(msg)
+        sys.exit(0)
+    SSL_MODE = setup_ssl()
+    app = App()
+    app.out.put(f"[{now_str()}] SSL: {SSL_MODE}")
+    app.mainloop()

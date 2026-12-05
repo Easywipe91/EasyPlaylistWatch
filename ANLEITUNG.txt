@@ -1,0 +1,175 @@
+EasyPlaylistWatch - Anleitung
+=============================
+
+Loggt, wann Titel in einer Spotify-Playlist hinzugefuegt oder entfernt werden
+(Datum, Uhrzeit, Kuenstler, Titel, Album, hinzugefuegt von).
+
+
+1. SPOTIFY-DEVELOPER-APP ANLEGEN (einmalig)
+-------------------------------------------
+Voraussetzung: Der Spotify-Account, der die App anlegt, braucht Premium.
+
+1. https://developer.spotify.com/dashboard oeffnen und einloggen
+2. "Create app" klicken
+   - App name / Description: beliebig, z.B. "EasyPlaylistWatch"
+   - Redirect URI (exakt so eintragen):  http://127.0.0.1:8888/callback
+   - Bei "Which API/SDKs are you planning to use?" -> "Web API" anhaken
+   - Speichern
+3. In der App auf "Settings" -> die "Client ID" kopieren
+   (das Client Secret wird NICHT gebraucht)
+
+
+2. EXE BAUEN (oder Skript direkt starten)
+-----------------------------------------
+Einfachster Weg: fertige EasyPlaylistWatch.exe unter
+https://github.com/Easywipe91/EasyPlaylistWatch/releases herunterladen.
+Selbst bauen ist nur noetig, wenn du am Code etwas aenderst:
+
+Variante A - .exe bauen:
+1. Python 3.10+ von https://www.python.org installieren
+   (bei der Installation "Add python.exe to PATH" anhaken)
+2. EasyPlaylistWatch.py und build_exe.bat in denselben Ordner legen
+3. build_exe.bat doppelklicken
+4. Fertige Datei: dist\EasyPlaylistWatch.exe
+   -> diese .exe in einen eigenen Ordner kopieren (dort landen auch Logs)
+
+Variante B - ohne .exe:
+   Doppelklick auf EasyPlaylistWatch.py (wenn Python installiert ist)
+
+Tipp: Darf auf dem Arbeitsrechner nichts installiert werden, die .exe
+zu Hause bauen und nur die .exe mitnehmen. Sie braucht kein Python.
+
+
+3. BENUTZEN
+-----------
+1. Tool starten
+2. Client ID ins Feld "Client ID" einfuegen
+3. "Bei Spotify einloggen" klicken -> Browser oeffnet sich -> zustimmen
+   -> Status oben rechts zeigt "eingeloggt"
+   (der Login bleibt gespeichert, muss nur einmal gemacht werden)
+4. In Spotify: Playlist -> "..." -> Teilen -> "Link zur Playlist kopieren"
+   -> in das Feld "Playlist-Link" einfuegen
+5. Intervall waehlen (Standard 60 Sekunden, minimal 15)
+6. "Start" klicken
+
+Beim ersten Start wird nur der aktuelle Stand gespeichert.
+Ab dann wird jede Aenderung geloggt:
+
+  [03.12.2026 10:25:00] + HINZUGEFUEGT  Kuenstler - Titel [Album] (von Name)
+  [03.12.2026 10:31:12] - ENTFERNT      Kuenstler - Titel  (war drin seit ...)
+
+Hinweise:
+- Bei HINZUGEFUEGT ist die Zeit der echte Zeitpunkt laut Spotify.
+- Bei ENTFERNT ist es der Zeitpunkt, an dem das Tool es bemerkt hat
+  (Spotify speichert keinen Loesch-Zeitpunkt).
+- Aenderungen, waehrend das Tool aus war, werden beim naechsten Start erkannt.
+- Das Tool loggt nur, solange es laeuft (Fenster oder Tray).
+
+
+AUTOSTART & TRAY
+----------------
+- Haken "Mit Windows starten": Tool startet bei der Windows-Anmeldung und
+  beginnt automatisch mit der Ueberwachung.
+  Haken "...dabei im Tray starten": an = unsichtbar im Tray, aus = Fenster offen.
+- Nach dem Hochfahren: einfach in Spotify auf Play druecken. War die Rotation
+  an, laeuft sie automatisch weiter und uebernimmt ab dem naechsten Song.
+  Startet Spotify mit einem Song, der in dieser Runde schon lief, wird er
+  sofort uebersprungen - ausser es ist der Song, der beim Herunterfahren lief.
+  (Eintrag unter HKCU\...\Run, keine Admin-Rechte noetig.)
+  Nach dem Verschieben der .exe den Haken einmal aus- und wieder anmachen.
+- Haken "Schliessen/Minimieren -> ins Tray": X oder Minimieren schickt
+  das Fenster ins Tray statt es zu beenden.
+- Tray-Symbol (blaues Listen-Symbol): Doppelklick = Oeffnen,
+  Rechtsklick = Oeffnen / Start-Stop / Beenden.
+
+
+ROTATION (jeder Song genau einmal)
+----------------------------------
+Voraussetzung: Spotify Premium auf dem abspielenden Account. Nach dem Update
+EINMAL neu auf "Bei Spotify einloggen" klicken (zusaetzliche Rechte).
+
+- "Rotation starten": Laeuft nichts, startet das Tool die Wiedergabe selbst.
+  Laeuft schon etwas, uebernimmt es ab dem naechsten Song.
+- Spotify-eigenes Shuffle ist egal: Sobald ein Song beginnt, reiht das Tool
+  schon den naechsten noch nicht gespielten Song ein. Wer in Spotify skippt,
+  landet so direkt beim richtigen naechsten Song.
+- Ein Song zaehlt als gespielt nach der eingestellten Zeit (Feld "Zaehlt als
+  gespielt nach ... s", Standard 30 s, 5-300 s; bei sehr kurzen Songs reicht
+  die halbe Laufzeit). Aenderungen wirken sofort.
+- Kein Anspielen von schon gelaufenen Songs: In den letzten 20 s jedes Songs
+  schaut das Tool in die Spotify-Warteschlange. Steht als Naechstes ein Song,
+  der in dieser Runde schon lief (z.B. von einem Kollegen eingereiht oder
+  Spotify-Shuffle), wechselt das Tool in der letzten Sekunde direkt zum
+  naechsten offenen Song - der schon gelaufene startet gar nicht erst.
+  (Loeschen aus der Warteschlange bietet Spotify nicht an; das Tool umgeht
+  den Eintrag deshalb jedes Mal, wenn er dran waere.)
+- Nur wenn jemand in Spotify DIREKT einen schon gelaufenen Song anklickt,
+  ist er kurz zu hoeren - dann springt das Tool sofort weiter.
+- Uebersprungene Songs kommen spaeter in der Runde nochmal - ausser der Haken
+  "Uebersprungene zaehlen als gespielt" ist gesetzt.
+- Neue Songs in der Playlist kommen zufaellig mit in die laufende Runde,
+  geloeschte fallen raus.
+- Sind alle Songs gelaufen: neue Runde, neu gemischt, automatisch.
+- Ist die Rotation an, startet sie beim naechsten Tool-Start automatisch wieder
+  (auch nach Windows-Neustart mit Autostart). Sie wartet dann, bis in Spotify
+  etwas laeuft, und macht genau dort weiter, wo sie aufgehoert hat.
+- Buttons "Play/Pause" und "Skip": steuern Spotify direkt aus dem Tool.
+  Skip springt zum naechsten offenen Song der Rotation; ob der uebersprungene
+  Song zaehlt, richtet sich nach dem Haken "Uebersprungene zaehlen als gespielt".
+  Ohne laufende Rotation wirken sie wie die normalen Spotify-Tasten.
+- "Runde zuruecksetzen": alles auf Anfang - wieder Runde 1, 0 gespielt,
+  neu gemischt. Wirkt sofort (auch wenn die Rotation gerade aus ist).
+
+Dateien:
+rotation_log.txt       - eigenes Log: was gespielt/eingereiht/uebersprungen wurde
+rotation_<ID>.json     - Rotationsstand (Runde, gespielte Songs, Reihenfolge)
+Fehlt die .json, wird der Stand aus rotation_log.txt wiederhergestellt.
+
+
+UPDATES
+-------
+- Neue Versionen gibt es unter https://github.com/Easywipe91/EasyPlaylistWatch/releases
+- Das Tool prueft beim Start automatisch auf Updates (meldet sich nur, wenn
+  es eins gibt; im Tray zeigt nur der Button "Update verfuegbar" es an).
+- Button "Nach Updates suchen": laedt die neue .exe, beendet das Tool,
+  tauscht die Datei aus und startet neu. Login, Einstellungen und
+  Rotationsstand bleiben erhalten.
+- Blockiert das Firmennetz GitHub, erscheint eine Fehlermeldung - dann die
+  .exe von der Releases-Seite laden und von Hand austauschen.
+
+4. DATEIEN (liegen neben der .exe)
+----------------------------------
+playlist_log.txt      - das Log
+config.json           - Client ID, Playlist, Intervall
+token.json            - Spotify-Login (nicht weitergeben!)
+state_<ID>.json       - letzter bekannter Stand der Playlist
+
+Autostart beim Oeffnen: in config.json  "autostart": true  ergaenzen.
+Neu einloggen: token.json loeschen.
+
+
+5. PROBLEME
+-----------
+- "INVALID_CLIENT: Invalid redirect URI"
+    -> Redirect URI im Dashboard exakt: http://127.0.0.1:8888/callback
+- Login-Fenster haengt / Port belegt
+    -> anderes Programm nutzt Port 8888, Tool neu starten
+- "CERTIFICATE_VERIFY_FAILED" (typisch im Firmennetz)
+    -> .exe mit der aktuellen build_exe.bat neu bauen (installiert
+       "truststore", damit der Windows-Zertifikatsspeicher genutzt wird).
+       Beim Start muss im Log stehen: "SSL: Windows-Zertifikatsspeicher".
+       Ohne .exe:  python -m pip install truststore
+    -> Hilft das nicht: Firmen-Stammzertifikat von der IT als .pem/.cer
+       (Base64) holen, neben die .exe legen und in config.json eintragen:
+       "ca_file": "firma.pem"
+- "Kein Zugriff auf die Playlist (403)"
+    -> Spotify gibt Playlist-Inhalte nur heraus, wenn der eingeloggte Account
+       BESITZER oder MITWIRKENDER der Playlist ist. Mit dem Besitzer-Account
+       einloggen oder den Account als Mitwirkenden einladen.
+- "API-Fehler 403" bei Rotation (/me/player)
+    -> Account hat kein Premium, oder neu einloggen (fehlende Rechte)
+- "API-Fehler 403"
+    -> Account ist nicht Premium oder nicht unter "User Management"
+       der Developer-App eingetragen
+- "API-Fehler 404"
+    -> Playlist-Link falsch oder Playlist privat und gehoert nicht dir
