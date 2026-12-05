@@ -55,6 +55,7 @@ jobs:
         run: python -m PyInstaller --onefile --noconsole --name EasyPlaylistWatch EasyPlaylistWatch.py
 
       - name: Update-Selbsttest auf Windows (Austausch + Neustart der EXE)
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $d = Join-Path $env:RUNNER_TEMP "upd"
@@ -67,16 +68,19 @@ jobs:
           Get-Content "$d\selftest_ok.txt"
 
       - name: Screenshots der Oberflaeche (dunkel + hell)
+        timeout-minutes: 3
+        continue-on-error: true
         shell: pwsh
         run: |
           Start-Process -FilePath dist\EasyPlaylistWatch.exe -ArgumentList "--screenshot","$env:RUNNER_TEMP\gui_dark.png" -Wait
           Start-Process -FilePath dist\EasyPlaylistWatch.exe -ArgumentList "--screenshot","$env:RUNNER_TEMP\gui_light.png","--light" -Wait
-          Get-ChildItem $env:RUNNER_TEMP\gui_*.png | Format-Table Name, Length
+          Get-ChildItem $env:RUNNER_TEMP\gui_* | Format-Table Name, Length
+          Get-Content $env:RUNNER_TEMP\gui_*.error.txt -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
         with:
           name: screenshots
-          path: ${{ runner.temp }}/gui_*.png
+          path: ${{ runner.temp }}/gui_*
           if-no-files-found: warn
 
       - name: Release erstellen

@@ -1737,14 +1737,21 @@ def screenshot_mode():
     app.attributes("-topmost", True)
 
     def shot():
-        from PIL import ImageGrab
-        app.update()
-        x, y = app.winfo_rootx(), app.winfo_rooty()
-        ImageGrab.grab(bbox=(x, y, x + app.winfo_width(), y + app.winfo_height()), all_screens=True).save(out)
-        app.quit_app()
+        try:
+            from PIL import ImageGrab
+            app.update()
+            x, y = app.winfo_rootx(), app.winfo_rooty()
+            ImageGrab.grab(bbox=(x, y, x + app.winfo_width(), y + app.winfo_height()), all_screens=True).save(out)
+        except Exception:
+            import traceback
+            with open(out + ".error.txt", "w", encoding="utf-8") as f:
+                f.write(traceback.format_exc())
+        finally:
+            os._exit(0)  # sofort beenden (Tray-Thread etc. nicht abwarten)
     app.after(2500, shot)
+    app.after(20000, lambda: os._exit(1))  # Notbremse
     app.mainloop()
-    sys.exit(0)
+    os._exit(0)
 
 
 if __name__ == "__main__":
