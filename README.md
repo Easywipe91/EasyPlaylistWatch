@@ -16,5 +16,5 @@ Einrichtung (Spotify-Developer-App, Login, Rotation): siehe [ANLEITUNG.txt](ANLE
 ## Neue Version veröffentlichen
 
 1. `APP_VERSION` in `EasyPlaylistWatch.py` erhöhen, z. B. `1.0.1`
-2. Committen und einen passenden Tag pushen: `git tag v1.0.1 && git push origin v1.0.1`
-3. GitHub Actions baut die EXE und hängt sie automatisch an das Release.
+2. Auf `main` pushen.
+3. GitHub Actions baut die EXE und veröffentlicht automatisch das Release `v1.0.1` (Tag wird automatisch angelegt).
