@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -132,26 +132,41 @@ def download_and_install(url, size, progress=None):
     if size and got != size:
         os.remove(new)
         raise RuntimeError(f"Download unvollständig ({got} von {size} Bytes).")
-    bat = os.path.join(os.environ.get("TEMP", BASE_DIR), "EasyPlaylistWatch_update.bat")
-    pid = os.getpid()
-    with open(bat, "w", encoding="mbcs" if os.name == "nt" else "utf-8") as f:
-        f.write(f"""@echo off
-:wait
-tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)
-set n=0
-:move
-move /y "{new}" "{exe}" >nul 2>&1
-if not errorlevel 1 goto ok
-set /a n+=1
-if %n% geq 15 goto ok
-timeout /t 1 /nobreak >nul
-goto move
-:ok
-start "" "{exe}"
-del "%~f0"
-""")
+    # Laufende .exe darf unter Windows umbenannt (nicht ueberschrieben) werden:
+    # alt -> .old, neu -> Originalname, dann neue Version starten.
+    old = exe + ".old"
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+    except OSError:
+        old = exe + f".{int(time.time())}.old"
+    os.rename(exe, old)
+    try:
+        os.rename(new, exe)
+    except OSError:
+        os.rename(old, exe)  # zurueckrollen
+        raise
     import subprocess
-    subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000 | 0x00000008, close_fds=True)  # kein Fenster, losgeloest
+    subprocess.Popen([exe, "--after-update"], cwd=os.path.dirname(exe), close_fds=True,
+                     creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+
+
+def cleanup_old_versions():
+    """Alte .old-Dateien nach einem Update entfernen (die alte Version beendet sich gerade)."""
+    if not getattr(sys, "frozen", False):
+        return
+    d, name = os.path.split(sys.executable)
+    for _ in range(30):
+        left = 0
+        for f in os.listdir(d):
+            if f.startswith(name) and (f.endswith(".old") or f.endswith(".new")):
+                try:
+                    os.remove(os.path.join(d, f))
+                except OSError:
+                    left += 1
+        if not left:
+            return
+        time.sleep(1)
 
 
 # ---------------------------------------------------------------- SSL
@@ -1545,21 +1560,25 @@ class App(tk.Tk):
         self.destroy()
 
 
-def single_instance():
+def single_instance(wait_s=0):
     """Verhindert, dass das Tool doppelt laeuft (sonst wird alles doppelt eingereiht)."""
     import socket
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", 47391))
-        s.listen(1)
-        return s
-    except OSError:
-        s.close()
-        return None
+    deadline = time.time() + wait_s
+    while True:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 47391))
+            s.listen(1)
+            return s
+        except OSError:
+            s.close()
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.5)
 
 
 if __name__ == "__main__":
-    _instance_lock = single_instance()
+    _instance_lock = single_instance(wait_s=30 if "--after-update" in sys.argv else 0)
     if not _instance_lock:
         msg = f"{APP} läuft bereits (siehe Tray-Symbol unten rechts)."
         try:
@@ -1569,6 +1588,9 @@ if __name__ == "__main__":
             print(msg)
         sys.exit(0)
     SSL_MODE = setup_ssl()
+    threading.Thread(target=cleanup_old_versions, daemon=True).start()
     app = App()
     app.out.put(f"[{now_str()}] SSL: {SSL_MODE}")
+    if "--after-update" in sys.argv:
+        app.out.put(("rot", f"[{now_str()}] ⬆ Update auf v{APP_VERSION} installiert"))
     app.mainloop()
