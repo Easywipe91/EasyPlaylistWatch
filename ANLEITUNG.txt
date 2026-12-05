@@ -122,6 +122,9 @@ EINMAL neu auf "Bei Spotify einloggen" klicken (zusaetzliche Rechte).
   der Zeit liefen, als gespielt nach ("lief waehrend der Pause"). Spotify
   liefert max. die letzten 50 Songs und nur solche, die ~30 s liefen.
   Benoetigt einmaliges Neu-Einloggen (ab v1.0.2).
+- Button "Verlauf abgleichen": prueft die letzten 50 gehoerten Songs und
+  traegt Playlist-Songs nach, die in der aktuellen Runde gelaufen, aber noch
+  nicht erfasst sind (nur Songs seit Beginn der aktuellen Runde).
 - "Runde zuruecksetzen": alles auf Anfang - wieder Runde 1, 0 gespielt,
   neu gemischt. Wirkt sofort (auch wenn die Rotation gerade aus ist).
 

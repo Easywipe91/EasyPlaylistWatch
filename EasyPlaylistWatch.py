@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -435,7 +435,8 @@ class Spotify:
 
     def recently_played(self, after_s):
         """Zuletzt gehoerte Songs (max. 50) seit after_s (Unix-Zeit). Spotify fuehrt nur Songs ab ~30 s."""
-        d = self.get(f"/me/player/recently-played?limit=50&after={int(after_s * 1000)}") or {}
+        q = f"&after={int(after_s * 1000)}" if after_s else ""
+        d = self.get(f"/me/player/recently-played?limit=50{q}") or {}
         return d.get("items") or []
 
     def get_queue(self):
@@ -626,6 +627,7 @@ class Rotation(threading.Thread):
         self.reset_on_start = bool(st.get("reset"))
         self.saved_cur = st.get("last_cur")  # lief beim letzten Beenden
         self.last_active = st.get("last_active")  # wann das Tool zuletzt erfolgreich mit Spotify sprach
+        self.round_started = st.get("round_started")  # Beginn der aktuellen Runde
         self.recent_ok = True
         # wie oft steht ein Song (von uns eingereiht) noch in Spotifys Warteschlange
         self.pending = collections.Counter(st.get("pending", {}) if isinstance(st.get("pending"), dict) else {})
@@ -656,7 +658,7 @@ class Rotation(threading.Thread):
         save_json(self.sfile, {
             "round": self.round, "played": self.played, "order": self.order,
             "queued_after": self.queued_after, "queued_uri": self.queued_uri, "last_cur": self.cur,
-            "last_active": self.last_active,
+            "last_active": self.last_active, "round_started": self.round_started,
             "pending": {u: n for u, n in self.pending.items() if n > 0 and u in self.pool},
             "titles": {u: self.titles[u] for u in self.pool if u in self.titles},
         })
@@ -711,8 +713,11 @@ class Rotation(threading.Thread):
         artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
         return self.by_key.get(self.song_key(item.get("name"), artists), uri)
 
-    def backfill(self, since):
+    def backfill(self, since, manual=False):
         """Songs nachtragen, die liefen, waehrend das Tool pausiert war (Sperre, aus, offline)."""
+        if manual:
+            self.recent_ok = True
+            self.warned = None
         if not self.recent_ok:
             return
         if not self.sp.has_recent_scope():
@@ -739,12 +744,14 @@ class Rotation(threading.Thread):
                     when = t.astimezone().strftime("%H.%M Uhr")
                 except ValueError:
                     when = "?"
-                self.mark_played(uri, f"lief während der Pause, {when}")
+                self.mark_played(uri, f"lief laut Spotify-Verlauf, {when}")
                 n += 1
         if len(items) >= 50:
             self.log("⚠ Pause war lang – Spotify liefert nur die letzten 50 Songs, ältere fehlen evtl.")
         if n:
-            self.log(f"⟲ {n} Song(s) aus der Pause nachgetragen")
+            self.log(f"⟲ {n} Song(s) aus dem Spotify-Verlauf nachgetragen")
+        elif manual:
+            self.log(f"⟲ Verlauf abgeglichen ({len(items)} Songs geprüft) – nichts nachzutragen")
 
     # --- Logik
     def refresh(self):
@@ -780,6 +787,7 @@ class Rotation(threading.Thread):
             self.log(f"■ Runde {self.round} abgeschlossen – alle {len(self.pool)} Songs liefen")
         self.round += 1
         self.played = []
+        self.round_started = time.time()
         self.order = self.pool[:]
         for i in range(len(self.order) - 1, 0, -1):  # Fisher-Yates
             j = secrets.randbelow(i + 1)
@@ -1034,6 +1042,9 @@ class Rotation(threading.Thread):
         self.wake.set()
 
     def handle_cmd(self, cmd):
+        if cmd == "scan":
+            self.backfill(self.round_started, manual=True)
+            return
         st = self.sp.player_state()
         item = (st or {}).get("item")
         dev_id = (st or {}).get("device", {}).get("id") if st else None
@@ -1148,6 +1159,7 @@ class App(tk.Tk):
         mp.bind("<Return>", lambda e: self.on_minplay_changed())
         ttk.Label(rot, text="s").pack(side="left", padx=(0, 10))
         ttk.Button(rot, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
+        ttk.Button(rot, text="Verlauf abgleichen", command=self.scan_history).pack(side="left", padx=(6, 0))
         self.rot_status = ttk.Label(rot, text="aus")
         self.rot_status.pack(side="left", padx=10)
 
@@ -1433,6 +1445,15 @@ class App(tk.Tk):
             except Exception as e:
                 self.out.put(("rot", f"[{now_str()}] ! Fehler: {e}"))
         threading.Thread(target=work, daemon=True).start()
+
+    def scan_history(self):
+        if not self.rotation:
+            messagebox.showinfo(APP, "Bitte zuerst die Rotation starten.")
+            return
+        if not self.get_sp().has_recent_scope():
+            messagebox.showwarning(APP, "Dafür bitte einmal neu auf „Bei Spotify einloggen“ klicken.")
+            return
+        self.rotation.request_cmd("scan")
 
     def on_skip_changed(self):
         if self.rotation:
