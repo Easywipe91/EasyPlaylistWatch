@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -132,8 +132,12 @@ def download_and_install(url, size, progress=None):
     if size and got != size:
         os.remove(new)
         raise RuntimeError(f"Download unvollständig ({got} von {size} Bytes).")
-    # Laufende .exe darf unter Windows umbenannt (nicht ueberschrieben) werden:
-    # alt -> .old, neu -> Originalname, dann neue Version starten.
+    install_and_restart(exe, new)
+
+
+def install_and_restart(exe, new, extra_args=()):
+    """Laufende .exe darf unter Windows umbenannt (nicht ueberschrieben) werden:
+    alt -> .old, neu -> Originalname, dann neue Version starten."""
     old = exe + ".old"
     try:
         if os.path.exists(old):
@@ -147,7 +151,12 @@ def download_and_install(url, size, progress=None):
         os.rename(old, exe)  # zurueckrollen
         raise
     import subprocess
-    subprocess.Popen([exe, "--after-update"], cwd=os.path.dirname(exe), close_fds=True,
+    # Wichtig: PyInstaller gibt interne Umgebungsvariablen an Kindprozesse weiter. Ohne Reset
+    # haelt sich die neue .exe fuer einen Teil der alten und nutzt deren (gleich geloeschte)
+    # Hilfsdateien -> Absturz "Failed to obtain/convert traceback".
+    env = {k: v for k, v in os.environ.items() if not (k.startswith("_PYI") or k.startswith("_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    subprocess.Popen([exe, "--after-update", *extra_args], cwd=os.path.dirname(exe), close_fds=True, env=env,
                      creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
 
 
@@ -1603,7 +1612,24 @@ def single_instance(wait_s=0):
             time.sleep(0.5)
 
 
+def selftest():
+    """--selftest-update: Update-Austausch mit sich selbst durchspielen.
+    --selftest (nach dem Neustart): Erfolg in selftest_ok.txt vermerken."""
+    if "--selftest-update" in sys.argv:
+        import shutil
+        shutil.copyfile(sys.executable, sys.executable + ".new")
+        install_and_restart(sys.executable, sys.executable + ".new", extra_args=("--selftest",))
+        sys.exit(0)
+    if "--selftest" in sys.argv:
+        setup_ssl()
+        import tkinter  # GUI-Bibliothek muss sich laden lassen
+        with open(os.path.join(BASE_DIR, "selftest_ok.txt"), "w", encoding="utf-8") as f:
+            f.write(f"v{APP_VERSION} gestartet mit {sys.argv[1:]}\n")
+        sys.exit(0)
+
+
 if __name__ == "__main__":
+    selftest()
     _instance_lock = single_instance(wait_s=30 if "--after-update" in sys.argv else 0)
     if not _instance_lock:
         msg = f"{APP} läuft bereits (siehe Tray-Symbol unten rechts)."

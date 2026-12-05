@@ -57,6 +57,19 @@ jobs:
         if: steps.exists.outputs.skip == 'false'
         run: python -m PyInstaller --onefile --noconsole --name EasyPlaylistWatch EasyPlaylistWatch.py
 
+      - name: Update-Selbsttest auf Windows (Austausch + Neustart der EXE)
+        if: steps.exists.outputs.skip == 'false'
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "upd"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item dist\EasyPlaylistWatch.exe "$d\EasyPlaylistWatch.exe"
+          Start-Process -FilePath "$d\EasyPlaylistWatch.exe" -ArgumentList "--selftest-update" -WorkingDirectory $d -Wait
+          for ($i = 0; $i -lt 60; $i++) { if (Test-Path "$d\selftest_ok.txt") { break }; Start-Sleep 1 }
+          Get-ChildItem $d | Format-Table Name, Length
+          if (!(Test-Path "$d\selftest_ok.txt")) { throw "Neue Version ist nach dem Update NICHT gestartet" }
+          Get-Content "$d\selftest_ok.txt"
+
       - name: Release erstellen
         if: steps.exists.outputs.skip == 'false'
         uses: softprops/action-gh-release@v2
