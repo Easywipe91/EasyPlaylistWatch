@@ -67,6 +67,20 @@ jobs:
           if (!(Test-Path "$d\selftest_ok.txt")) { throw "Neue Version ist nach dem Update NICHT gestartet" }
           Get-Content "$d\selftest_ok.txt"
 
+      - name: Autostart-Selbsttest auf Windows (Aufgabenplanung)
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "auto"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item dist\EasyPlaylistWatch.exe "$d\EasyPlaylistWatch.exe"
+          $p = Start-Process -FilePath "$d\EasyPlaylistWatch.exe" -ArgumentList "--selftest-autostart" -WorkingDirectory $d -PassThru
+          if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force; throw "Zeitlimit" }
+          $r = Get-Content "$d\selftest_autostart.txt" -Raw
+          Write-Host $r
+          if ($r -notmatch "an: Aufgabenplanung") { throw "Aufgabe wurde nicht angelegt" }
+          if ($r -notmatch "(?s)aus: aus.*Aufgabe vorhanden: False") { throw "Aufgabe wurde nicht entfernt" }
+
       - name: Release erstellen
         if: steps.exists.outputs.skip == 'false'
         uses: softprops/action-gh-release@v2

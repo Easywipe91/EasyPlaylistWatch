@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -48,16 +48,56 @@ ROT_LOG_FILE = os.path.join(BASE_DIR, "rotation_log.txt")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
-def autostart_command():
+TASK_NAME = APP  # Name der Aufgabe in der Windows-Aufgabenplanung
+
+
+def autostart_parts():
+    """(Programm, Argumente) fuer den Autostart."""
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}" --tray'
+        return sys.executable, "--tray"
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.exists(pyw):
         pyw = sys.executable
-    return f'"{pyw}" "{os.path.abspath(__file__)}" --tray'
+    return pyw, f'"{os.path.abspath(__file__)}" --tray'
 
 
-def autostart_get():
+def autostart_command():
+    exe, args = autostart_parts()
+    return f'"{exe}" {args}'
+
+
+def _run_hidden(args):
+    import subprocess
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, creationflags=0x08000000, timeout=30)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def _run_elevated(exe, params, wait_for, timeout=45):
+    """Startet exe mit Admin-Rechten (Windows fragt per UAC) und wartet, bis wait_for() True liefert."""
+    try:
+        import ctypes
+        if ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 0) <= 32:
+            return False  # abgelehnt oder nicht moeglich
+    except Exception:
+        return False
+    end = time.time() + timeout
+    while time.time() < end:
+        if wait_for():
+            return True
+        time.sleep(1)
+    return wait_for()
+
+
+def task_exists():
+    if os.name != "nt":
+        return False
+    return _run_hidden(["schtasks", "/query", "/tn", TASK_NAME])[0] == 0
+
+
+def _run_key_exists():
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -67,7 +107,7 @@ def autostart_get():
         return False
 
 
-def autostart_set(enable):
+def _run_key_set(enable):
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if enable:
@@ -77,6 +117,70 @@ def autostart_set(enable):
                 winreg.DeleteValue(k, APP)
             except FileNotFoundError:
                 pass
+
+
+def _task_xml():
+    from xml.sax.saxutils import escape as e
+    exe, args = autostart_parts()
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Startet {APP} direkt bei der Anmeldung</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{e(user)}</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{e(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{e(exe)}</Command><Arguments>{e(args)}</Arguments><WorkingDirectory>{e(os.path.dirname(exe))}</WorkingDirectory></Exec>
+  </Actions>
+</Task>
+"""
+
+
+def autostart_get():
+    return task_exists() or _run_key_exists()
+
+
+def autostart_set(enable, elevate=False):
+    """Autostart ueber die Aufgabenplanung (startet ohne Verzoegerung). Klappt das nicht, Fallback auf
+    den normalen Windows-Autostart. Liefert eine Beschreibung des genutzten Wegs."""
+    if enable:
+        xml = os.path.join(os.environ.get("TEMP", BASE_DIR), f"{APP}_task.xml")
+        with open(xml, "w", encoding="utf-16") as f:
+            f.write(_task_xml())
+        rc, out = _run_hidden(["schtasks", "/create", "/tn", TASK_NAME, "/xml", xml, "/f"])
+        if rc != 0 and elevate:
+            _run_elevated("schtasks.exe", f'/create /tn "{TASK_NAME}" /xml "{xml}" /f', task_exists)
+        try:
+            os.remove(xml)
+        except OSError:
+            pass
+        if task_exists():
+            _run_key_set(False)  # alten Autostart-Eintrag entfernen (sonst doppelt)
+            return "Aufgabenplanung (Start direkt bei Anmeldung)"
+        _run_key_set(True)
+        return f"normaler Windows-Autostart (Aufgabenplanung nicht erlaubt: {out[:120]})"
+    _run_key_set(False)
+    if task_exists():
+        rc, out = _run_hidden(["schtasks", "/delete", "/tn", TASK_NAME, "/f"])
+        if rc != 0 and elevate:
+            _run_elevated("schtasks.exe", f'/delete /tn "{TASK_NAME}" /f', lambda: not task_exists())
+        if task_exists():
+            raise RuntimeError(f"Aufgabe konnte nicht entfernt werden: {out[:120]}")
+    return "aus"
 
 
 def make_tray_image():
@@ -1247,6 +1351,7 @@ class App(tk.Tk):
         self.update_status()
         self.after(300, self.poll_queue)
         self.after(4000, lambda: self.check_updates(manual=False))  # beim Start still pruefen
+        self.after(6000, self.migrate_autostart)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bind("<Unmap>", self.on_unmap)
 
@@ -1290,11 +1395,28 @@ class App(tk.Tk):
             self.after(10, self.withdraw)
 
     def toggle_autostart(self):
-        try:
-            autostart_set(self.auto_var.get())
-        except Exception as e:
-            self.auto_var.set(autostart_get())
-            messagebox.showerror(APP, f"Autostart konnte nicht gesetzt werden:\n{e}")
+        want = self.auto_var.get()
+
+        def work():
+            try:
+                mode = autostart_set(want, elevate=True)
+                self.out.put(f"[{now_str()}] Autostart: {mode}")
+            except Exception as e:
+                self.out.put(f"[{now_str()}] ! Fehler: Autostart konnte nicht geändert werden: {e}")
+            self.cmds.put(("autostart_done",))
+        threading.Thread(target=work, daemon=True).start()
+
+    def migrate_autostart(self):
+        """Alten Registry-Autostart einmalig auf die Aufgabenplanung umstellen (ohne Nachfrage)."""
+        def work():
+            if _run_key_exists() and not task_exists():
+                try:
+                    mode = autostart_set(True, elevate=False)
+                    if mode.startswith("Aufgabenplanung"):
+                        self.out.put(f"[{now_str()}] Autostart umgestellt: {mode}")
+                except Exception:
+                    pass
+        threading.Thread(target=work, daemon=True).start()
 
     def append(self, line, key="pl"):
         tag = ("add" if ("+ HINZUGEFÜGT" in line or "✓" in line) else
@@ -1587,6 +1709,8 @@ class App(tk.Tk):
             if isinstance(cmd, tuple):
                 if cmd[0] in ("update_found", "update_error"):
                     self.on_update_result(cmd[0], cmd[1], cmd[2])
+                elif cmd[0] == "autostart_done":
+                    self.auto_var.set(autostart_get())
                 elif cmd[0] == "update_progress":
                     g, t = cmd[1], cmd[2]
                     self.upd_btn.config(text=f"Lade Update … {g * 100 // t if t else 0} %")
@@ -1703,6 +1827,19 @@ def selftest():
         import shutil
         shutil.copyfile(sys.executable, sys.executable + ".new")
         install_and_restart(sys.executable, sys.executable + ".new", extra_args=("--selftest",))
+        sys.exit(0)
+    if "--selftest-autostart" in sys.argv:
+        res = []
+        try:
+            res.append("an: " + autostart_set(True))
+            res.append(f"Aufgabe vorhanden: {task_exists()}")
+            res.append(_run_hidden(["schtasks", "/query", "/tn", TASK_NAME, "/v", "/fo", "list"])[1][:1500])
+            res.append("aus: " + autostart_set(False))
+            res.append(f"Aufgabe vorhanden: {task_exists()}")
+        except Exception as e:
+            res.append(f"FEHLER: {e!r}")
+        with open(os.path.join(BASE_DIR, "selftest_autostart.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(res))
         sys.exit(0)
     if "--selftest" in sys.argv:
         setup_ssl()

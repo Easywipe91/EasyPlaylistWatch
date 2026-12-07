@@ -81,7 +81,11 @@ AUTOSTART & TRAY
   an, laeuft sie automatisch weiter und uebernimmt ab dem naechsten Song.
   Startet Spotify mit einem Song, der in dieser Runde schon lief, wird er
   sofort uebersprungen - ausser es ist der Song, der beim Herunterfahren lief.
-  (Eintrag unter HKCU\...\Run, keine Admin-Rechte noetig.)
+  Das Tool traegt sich dafuer in die Windows-Aufgabenplanung ein (Aufgabe
+  "EasyPlaylistWatch") und startet so direkt bei der Anmeldung. Ist das ohne
+  Admin-Rechte nicht erlaubt, fragt Windows einmal nach; ohne Admin-Rechte
+  wird der normale Windows-Autostart genutzt (startet etwas spaeter).
+  Im Log steht, welcher Weg genutzt wird.
   Nach dem Verschieben der .exe den Haken einmal aus- und wieder anmachen.
 - Haken "Schliessen/Minimieren -> ins Tray": X oder Minimieren schickt
   das Fenster ins Tray statt es zu beenden.
