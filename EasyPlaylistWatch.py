@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -725,6 +725,7 @@ class Rotation(threading.Thread):
         self.last_dur = 1
         self.peeked = None
         self.upcoming = None
+        self.fresh_start = True  # nach Programmstart: erst nach 10 s Laufzeit einreihen
         self.bypass_for = None   # Song, an dessen Ende direkt gewechselt wird
         self.peek_ok = True      # /me/player/queue verfuegbar?
         self.sfile = rotation_file(pid)
@@ -942,10 +943,25 @@ class Rotation(threading.Thread):
                     self.warn_once("nodev", "⚠ Kein Spotify-Gerät gefunden – Spotify öffnen")
                     self.status = f"{self.progress()} · warte auf Spotify"
                     return
+                if self.saved_cur or self.queued_uri:
+                    # Es gab schon eine Wiedergabe (z.B. vor dem Herunterfahren): wie die Play-Taste
+                    # in Spotify fortsetzen, statt einen Song neu zu starten (der evtl. noch in der
+                    # Warteschlange steht -> sonst doppelt)
+                    try:
+                        self.sp.resume(dev.get("id"))
+                        self.log(f"▶ Wiedergabe fortgesetzt auf \"{dev.get('name')}\"")
+                        self.start_playback = False
+                        self.next_wait = 3
+                        return
+                    except SpotifyError:
+                        pass  # nichts zum Fortsetzen -> neu starten
                 try:  # keinen Song nehmen, der noch (z.B. von gestern) in der Warteschlange steht
                     waiting = {self.norm(i) for i in self.sp.get_queue()}
                 except SpotifyError:
                     waiting = set()
+                # Spotify meldet die Warteschlange direkt nach dem Start oft leer -> auch die Songs
+                # meiden, die wir uns als "noch eingereiht" gemerkt haben
+                waiting |= {u for u, n in self.pending.items() if n > 0}
                 nxt = self.pick_next(exclude=waiting) or self.pick_next()
                 if nxt:
                     self.jumped = nxt
@@ -1023,6 +1039,14 @@ class Rotation(threading.Thread):
             self.mark_played(uri)
 
         remaining = dur - prog
+        if self.fresh_start and playing:
+            if prog < 10000 and remaining > (self.QUEUE_BEFORE + 1) * 1000:
+                # Nach dem Start meldet Spotify die Warteschlange evtl. noch leer -> kurz abwarten
+                self.status = f"{self.progress()} · prüfe Warteschlange nach Start …"
+                self.next_wait = max(1, min(5, (10000 - prog) / 1000))
+                return
+            self.fresh_start = False
+            self.peeked = None  # jetzt frisch in die Warteschlange schauen
         # Vorschau: kommt als Naechstes ein Song, der in dieser Runde schon lief?
         phase = ("final" if remaining <= 2500 else "spät" if remaining <= 6000 else
                  "früh" if remaining <= self.QUEUE_BEFORE * 1000 else "start")
@@ -1055,6 +1079,9 @@ class Rotation(threading.Thread):
             up = self.upcoming if self.peek_ok else None
             nxt_up = up[0] if up else None
             nxt = self.pick_next(exclude=uri)  # eigene Zufallsreihenfolge hat Vorrang
+            if up and nxt != up[0] and self.pending.get(up[0], 0) > 0 \
+                    and up[0] in self.pool and up[0] not in self.played and up[0] != uri:
+                nxt = up[0]  # unser eigener, noch offener Eintrag (z.B. von vor dem Neustart) kommt eh
             if nxt and nxt_up == nxt:
                 self.queued_after, self.queued_uri = uri, nxt  # steht schon als Naechstes drin
                 self.save()
