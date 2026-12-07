@@ -49,7 +49,7 @@ zu Hause bauen und nur die .exe mitnehmen. Sie braucht kein Python.
    (der Login bleibt gespeichert, muss nur einmal gemacht werden)
 4. In Spotify: Playlist -> "..." -> Teilen -> "Link zur Playlist kopieren"
    -> in das Feld "Playlist-Link" einfuegen
-5. Intervall waehlen (Standard 60 Sekunden, minimal 15)
+5. Intervall waehlen (Standard 300 Sekunden = 5 Minuten, minimal 15)
 6. "Start" klicken
 
 Beim ersten Start wird nur der aktuelle Stand gespeichert.
@@ -162,6 +162,7 @@ UPDATES
 ----------------------------------
 playlist_log.txt      - das Log
 config.json           - Client ID, Playlist, Intervall
+usage.json            - Abfragezaehler des Tages (Anzeige oben rechts)
 token.json            - Spotify-Login (nicht weitergeben!)
 state_<ID>.json       - letzter bekannter Stand der Playlist
 playlist_cache_<ID>.json - zwischengespeicherte Playlist (spart Abfragen beim Start)
@@ -195,3 +196,9 @@ Neu einloggen: token.json loeschen.
        der Developer-App eingetragen
 - "API-Fehler 404"
     -> Playlist-Link falsch oder Playlist privat und gehoert nicht dir
+
+SPARMODUS (Standard, Haekchen neben "Runde zuruecksetzen")
+- Weniger Abfragen an Spotify: mitten im Song nur alle 60 s nachsehen,
+  bei Pause/ohne Wiedergabe nur alle 60 s, am Songende weniger Schritte.
+- Folge: Ein Handeingriff in Spotify (Skip, Pause) wird bis zu 60 s spaeter erkannt.
+- Oben rechts steht "Abfragen heute: N". Ab 3000 kommt eine Warnung im Rotations-Log.

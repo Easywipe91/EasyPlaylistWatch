@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -41,6 +41,8 @@ CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
 LOG_FILE = os.path.join(BASE_DIR, "playlist_log.txt")
 LIMIT_FILE = os.path.join(BASE_DIR, "ratelimit.json")
+USAGE_FILE = os.path.join(BASE_DIR, "usage.json")
+USAGE_WARN = 3000
 ROT_LOG_FILE = os.path.join(BASE_DIR, "rotation_log.txt")
 
 
@@ -379,6 +381,10 @@ class Spotify:
         self.pl_lock = threading.Lock()
         self.pl_cache = {}  # playlist_id -> (snapshot_id, tracks)
         self.blocked_until = load_json(LIMIT_FILE, {}).get("until", 0)
+        u = load_json(USAGE_FILE, {})
+        self.usage_day = u.get("day") if u.get("day") == dt.date.today().isoformat() else dt.date.today().isoformat()
+        self.usage_n = u.get("n", 0) if u.get("day") == self.usage_day else 0
+        self.usage_warned = False
 
     # --- OAuth (PKCE)
     def login(self):
@@ -482,6 +488,7 @@ class Spotify:
         elif method in ("PUT", "POST"):
             data = b""
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        self.count_request()
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 raw = r.read()
@@ -507,6 +514,16 @@ class Spotify:
 
     def get(self, url):
         return self.request("GET", url)
+
+    def count_request(self):
+        """Zaehlt Abfragen pro Tag (nur zur Anzeige/Warnung)."""
+        with self.lock:
+            today = dt.date.today().isoformat()
+            if today != self.usage_day:
+                self.usage_day, self.usage_n, self.usage_warned = today, 0, False
+            self.usage_n += 1
+            if self.usage_n % 25 == 0:
+                save_json(USAGE_FILE, {"day": self.usage_day, "n": self.usage_n})
 
     # --- Player
     def player_state(self):
@@ -708,13 +725,20 @@ class Rotation(threading.Thread):
     eine neue Runde beginnt. Stand wird nach jeder Aenderung gespeichert."""
     POLL = 3            # Grundtakt; meist wird laenger gewartet (siehe step)
     MAX_WAIT = 20       # spaetestens alle 20 s nachsehen (Handeingriffe erkennen)
+    SPAR_MAX_WAIT = 60  # Sparmodus: mitten im Song nur alle 60 s nachsehen
+    IDLE_WAIT = 15      # ohne Wiedergabe / bei Pause
+    SPAR_IDLE_WAIT = 60
     QUEUE_BEFORE = 20   # so viele Sekunden vor Songende wird eingereiht
     REFRESH = 120       # Playlist-Aenderungen alle 2 min pruefen (1 Abfrage dank Cache)
+    SPAR_REFRESH = 300
     MIN_PLAY_MS = 30000 # ab 30 s (oder halber Laufzeit) gilt ein Song als gespielt
 
-    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False):
+    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False, spar=True):
         super().__init__(daemon=True)
         self.sp, self.pid, self.out = sp, pid, out
+        self.spar = spar
+        if spar:
+            self.MAX_WAIT, self.IDLE_WAIT, self.REFRESH = self.SPAR_MAX_WAIT, self.SPAR_IDLE_WAIT, self.SPAR_REFRESH
         self.skip_counts = skip_counts
         self.start_playback = start_playback
         self.stop_event = threading.Event()
@@ -1005,7 +1029,7 @@ class Rotation(threading.Thread):
                 return
             self.warn_once("idle", "… keine Wiedergabe – übernehme, sobald in Spotify etwas läuft")
             self.status = f"{self.progress()} · wartet auf Wiedergabe"
-            self.next_wait = 15
+            self.next_wait = self.IDLE_WAIT
             return
         self.start_playback = False
         self.warned = None
@@ -1088,6 +1112,8 @@ class Rotation(threading.Thread):
         # Vorschau: kommt als Naechstes ein Song, der in dieser Runde schon lief?
         phase = ("final" if remaining <= 2500 else "spät" if remaining <= 6000 else
                  "früh" if remaining <= self.QUEUE_BEFORE * 1000 else "start")
+        if self.spar and phase == "spät":
+            phase = "final" if remaining <= 2500 else "früh"  # im Sparmodus eine Queue-Abfrage weniger
         if playing and self.peek_ok and self.peeked != (uri, phase):
             self.peeked = (uri, phase)  # nur 3x pro Song in die Warteschlange schauen
             try:
@@ -1144,11 +1170,13 @@ class Rotation(threading.Thread):
 
         # sparsam abfragen: bis kurz vors Ende schlafen, nur am Songwechsel sekundengenau
         if not playing:
-            self.next_wait = 15
+            self.next_wait = self.IDLE_WAIT
         elif remaining > (self.QUEUE_BEFORE + 1) * 1000:
             self.next_wait = min(self.MAX_WAIT, (remaining - self.QUEUE_BEFORE * 1000) / 1000)
         elif remaining > 6000:
             self.next_wait = max(1, (remaining - 5500) / 1000)
+        elif self.spar and remaining > 3600:
+            self.next_wait = max(1, (remaining - 2400) / 1000)  # Sparmodus: weniger Abfragen am Songende
         else:
             self.next_wait = 1
         if playing and prog < 15000:
@@ -1319,8 +1347,11 @@ class App(tk.Tk):
         iv = ttk.Frame(frm)
         iv.grid(row=1, column=2, sticky="w")
         ttk.Label(iv, text="Intervall (s):").pack(side="left")
-        self.int_var = tk.StringVar(value=str(self.cfg.get("interval", 60)))
-        ttk.Spinbox(iv, from_=15, to=3600, increment=15, textvariable=self.int_var, width=6).pack(side="left", padx=4)
+        if self.cfg.get("interval_v") != 2:  # einmalig: neuer Standard 5 Min. (weniger Abfragen)
+            self.cfg["interval"] = max(300, int(self.cfg.get("interval", 300) or 300))
+            self.cfg["interval_v"] = 2
+        self.int_var = tk.StringVar(value=str(self.cfg.get("interval", 300)))
+        ttk.Spinbox(iv, from_=15, to=3600, increment=60, textvariable=self.int_var, width=6).pack(side="left", padx=4)
         frm.columnconfigure(1, weight=1)
 
         bar = ttk.Frame(self, padding=(8, 0))
@@ -1333,6 +1364,8 @@ class App(tk.Tk):
         self.upd_btn.pack(side="left", padx=(0, 6))
         self.tray_btn = ttk.Button(bar, text="Ins Tray", command=self.hide_to_tray)
         self.tray_btn.pack(side="left")
+        self.usage_lbl = ttk.Label(bar, text="")
+        self.usage_lbl.pack(side="right")
         self.status = ttk.Label(bar, text="")
         self.status.pack(side="right")
 
@@ -1368,6 +1401,9 @@ class App(tk.Tk):
         mp.bind("<FocusOut>", lambda e: self.on_minplay_changed())
         mp.bind("<Return>", lambda e: self.on_minplay_changed())
         ttk.Label(rot, text="s").pack(side="left", padx=(0, 10))
+        self.spar_var = tk.BooleanVar(value=self.cfg.get("spar", True))
+        ttk.Checkbutton(rot, text="Sparmodus", variable=self.spar_var,
+                        command=self.on_spar_changed).pack(side="left", padx=(0, 10))
         ttk.Button(rot, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
         ttk.Button(rot, text="Verlauf abgleichen", command=self.scan_history).pack(side="left", padx=(6, 0))
         self.rot_status = ttk.Label(rot, text="aus")
@@ -1693,10 +1729,16 @@ class App(tk.Tk):
             return
         self.cfg["rotation_on"] = True
         self.save_cfg()
-        self.rotation = Rotation(sp, pid, self.out, self.skip_var.get(), start_playback=manual)
+        self.rotation = Rotation(sp, pid, self.out, self.skip_var.get(), start_playback=manual,
+                                 spar=self.spar_var.get())
         self.rotation.MIN_PLAY_MS = self.min_play_s() * 1000
         self.rotation.start()
         self.rot_btn.config(text="■ Rotation stoppen")
+
+    def on_spar_changed(self):
+        self.save_cfg()
+        if self.rotation:
+            self.out.put(("rot", f"[{now_str()}] ℹ Sparmodus gilt ab dem nächsten Start der Rotation"))
 
     def min_play_s(self):
         try:
@@ -1773,6 +1815,7 @@ class App(tk.Tk):
             self.rot_status.config(text=self.rotation.status)
         else:
             self.rot_status.config(text="aus")
+        self.update_usage()
         self.update_played_list()
         while not self.cmds.empty():
             cmd = self.cmds.get()
@@ -1796,11 +1839,25 @@ class App(tk.Tk):
                 self.quit_app()
         self.after(300, self.poll_queue)
 
+    def update_usage(self):
+        sp = self._sp
+        if not sp:
+            return
+        n = sp.usage_n
+        txt = f"Abfragen heute: {n}"
+        if time.time() < sp.blocked_until:
+            txt += " · gesperrt bis " + dt.datetime.fromtimestamp(sp.blocked_until).strftime("%d.%m. %H:%M")
+        self.usage_lbl.config(text=txt)
+        if n >= USAGE_WARN and not sp.usage_warned:
+            sp.usage_warned = True
+            self.out.put(("rot", f"[{now_str()}] ⚠ Schon {n} Abfragen heute – Spotify könnte bald sperren"))
+
     def save_cfg(self):
         self.cfg.update(client_id=self.client_var.get().strip(), playlist=self.pl_var.get().strip(),
                         interval=self.interval(), close_to_tray=self.close_tray_var.get(),
                         skip_counts=self.skip_var.get() if hasattr(self, "skip_var") else False,
-                        min_play_s=self.min_play_s(),
+                        min_play_s=self.min_play_s(), interval_v=2,
+                        spar=self.spar_var.get() if hasattr(self, "spar_var") else True,
                         start_in_tray=self.start_tray_var.get() if hasattr(self, "start_tray_var") else True)
         save_json(CONFIG_FILE, self.cfg)
 
@@ -1808,7 +1865,7 @@ class App(tk.Tk):
         try:
             return max(15, int(self.int_var.get()))
         except ValueError:
-            return 60
+            return 300
 
     def update_status(self):
         sp = self.get_sp()
