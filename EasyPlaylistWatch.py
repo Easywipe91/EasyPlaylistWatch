@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -580,21 +580,21 @@ class Spotify:
             cached = self.pl_cache.get(pid)
             if not cached:  # Cache von der Platte (uebersteht Neustarts)
                 d = load_json(cache_file, {})
-                if d.get("snapshot") and d.get("tracks"):
+                if d.get("snapshot") and d.get("tracks") and d.get("v") == 2:  # v2: mit Abspielbarkeit
                     cached = self.pl_cache[pid] = (d["snapshot"], d["tracks"])
             if snap and cached and cached[0] == snap:
                 return list(cached[1])
             tracks = self._fetch_tracks(pid, progress)
             if snap:
                 self.pl_cache[pid] = (snap, tracks)
-                save_json(cache_file, {"snapshot": snap, "tracks": tracks})
+                save_json(cache_file, {"v": 2, "snapshot": snap, "tracks": tracks})
             return list(tracks)
 
     def _fetch_tracks(self, pid, progress=None):
         """Nutzt /items (seit Feb. 2026; /tracks ist gesperrt)."""
         tracks = []
         try:
-            page = self.get(f"/playlists/{pid}/items?limit=50")
+            page = self.get(f"/playlists/{pid}/items?limit=50&market=from_token")
         except SpotifyError as e:
             if "API-Fehler 403" in str(e):
                 raise SpotifyError("Kein Zugriff auf die Playlist (403): Der eingeloggte Account muss "
@@ -615,6 +615,10 @@ class Spotify:
                     "album": (obj.get("album") or {}).get("name", ""),
                     "added_at": entry.get("added_at"),
                     "added_by": (entry.get("added_by") or {}).get("id", ""),
+                    # in deinem Land abspielbar? (ausgegraute/gesperrte Songs nimmt Spotify zwar in die
+                    # Warteschlange, verwirft sie aber stillschweigend)
+                    "playable": bool(obj.get("is_playable", True)) and not entry.get("is_local")
+                                and not str(obj.get("uri", "")).startswith("spotify:local:"),
                 })
             if progress:
                 progress(len(tracks), page.get("total") or len(tracks))
@@ -745,6 +749,10 @@ class Rotation(threading.Thread):
         self.round_started = st.get("round_started")  # Beginn der aktuellen Runde
         self.recent_ok = True
         # wie oft steht ein Song (von uns eingereiht) noch in Spotifys Warteschlange
+        self.unplayable = set(st.get("unplayable", []))  # Songs, die Spotify nicht abspielt
+        self.unplayable_logged = set()
+        self.fails = collections.Counter()   # wie oft ein Song "verschwunden" ist
+        self.suspect = None                  # eingereiht, aber nicht gekommen -> pruefen
         self.pending = collections.Counter(st.get("pending", {}) if isinstance(st.get("pending"), dict) else {})
         if self.queued_uri and not self.pending[self.queued_uri]:
             self.pending[self.queued_uri] = 1
@@ -774,6 +782,7 @@ class Rotation(threading.Thread):
             "round": self.round, "played": self.played, "order": self.order,
             "queued_after": self.queued_after, "queued_uri": self.queued_uri, "last_cur": self.cur,
             "last_active": self.last_active, "round_started": self.round_started,
+            "unplayable": sorted(self.unplayable),
             "pending": {u: n for u, n in self.pending.items() if n > 0 and u in self.pool},
             "titles": {u: self.titles[u] for u in self.pool if u in self.titles},
         })
@@ -868,6 +877,23 @@ class Rotation(threading.Thread):
         elif manual:
             self.log(f"⟲ Verlauf abgeglichen ({len(items)} Songs geprüft) – nichts nachzutragen")
 
+    def song_failed(self, uri, why):
+        """Song kam trotz Einreihen/Start nicht -> nach 2 Fehlversuchen als nicht abspielbar markieren."""
+        if not uri or uri in self.unplayable:
+            return
+        self.fails[uri] += 1
+        if self.fails[uri] >= 2:
+            self.unplayable.add(uri)
+            self.unplayable_logged.add(uri)
+            self.pending[uri] = 0
+            if uri in self.pool:
+                self.pool.remove(uri)
+            if uri in self.order:
+                self.order.remove(uri)
+            self.log(f"⊘ {self.name(uri)} lässt sich nicht abspielen ({why}) – wird ab jetzt ausgelassen")
+            self.check_round_done()
+            self.save()
+
     # --- Logik
     def refresh(self):
         def prog(n, total):
@@ -875,6 +901,12 @@ class Rotation(threading.Thread):
         tracks = self.sp.playlist_tracks(self.pid, prog)
         pool, seen = [], set()
         for t in tracks:
+            if not t.get("playable", True) or t["uri"] in self.unplayable:
+                if t["uri"] not in self.unplayable_logged:
+                    self.unplayable_logged.add(t["uri"])
+                    self.log(f"⊘ nicht abspielbar (in Spotify ausgegraut/gesperrt), wird ausgelassen: "
+                             f"{t['artist']} - {t['title']}")
+                continue
             if t["uri"].startswith("spotify:") and t["uri"] not in seen:
                 seen.add(t["uri"])
                 pool.append(t["uri"])
@@ -1003,6 +1035,12 @@ class Rotation(threading.Thread):
             if uri not in self.pool:
                 arts = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
                 self.log(f"♪ läuft, aber nicht in der Playlist erkannt: {arts} - {item.get('name')} ({uri})")
+            if self.jumped and uri != self.jumped and self.queued_uri == self.jumped:
+                # direkt gestartet, aber Spotify spielt etwas anderes
+                self.song_failed(self.jumped, "Direktstart wurde ignoriert")
+                self.jumped = None
+            elif self.queued_uri and uri != self.queued_uri and self.queued_after == self.cur:
+                self.suspect = self.queued_uri  # gleich in der Warteschlange nachsehen, ob er noch drin ist
             if uri == self.jumped:
                 self.jumped = None
             elif self.pending[uri] > 0:
@@ -1055,6 +1093,10 @@ class Rotation(threading.Thread):
             try:
                 upcoming = [self.norm(i) for i in self.sp.get_queue()]
                 self.upcoming = upcoming
+                if self.suspect:
+                    if self.suspect not in upcoming and self.suspect != uri:
+                        self.song_failed(self.suspect, "verschwand aus der Warteschlange")
+                    self.suspect = None
                 nxt_up = upcoming[0] if upcoming else None
                 bad = nxt_up and nxt_up in self.pool and nxt_up in self.played
                 self.bypass_for = uri if bad else None

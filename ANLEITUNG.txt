@@ -135,6 +135,9 @@ EINMAL neu auf "Bei Spotify einloggen" klicken (zusaetzliche Rechte).
 - Button "Verlauf abgleichen": prueft die letzten 50 gehoerten Songs und
   traegt Playlist-Songs nach, die in der aktuellen Runde gelaufen, aber noch
   nicht erfasst sind (nur Songs seit Beginn der aktuellen Runde).
+- Nicht abspielbare Songs (in Spotify ausgegraut, z.B. in Deutschland gesperrt
+  oder entfernt) laesst das Tool automatisch aus ("⊘ nicht abspielbar" im Log).
+  Merkt Spotify es nicht an, erkennt das Tool es nach 2 Fehlversuchen.
 - "Runde zuruecksetzen": alles auf Anfang - wieder Runde 1, 0 gespielt,
   neu gemischt. Wirkt sofort (auch wenn die Rotation gerade aus ist).
 
