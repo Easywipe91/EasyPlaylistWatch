@@ -198,7 +198,7 @@ Neu einloggen: token.json loeschen.
     -> Playlist-Link falsch oder Playlist privat und gehoert nicht dir
 
 SPARMODUS (Standard, Haekchen neben "Runde zuruecksetzen")
-- Weniger Abfragen an Spotify: mitten im Song nur alle 60 s nachsehen,
-  bei Pause/ohne Wiedergabe nur alle 60 s, am Songende weniger Schritte.
-- Folge: Ein Handeingriff in Spotify (Skip, Pause) wird bis zu 60 s spaeter erkannt.
+- Weniger Abfragen an Spotify: mitten im Song nur alle 90 s nachsehen,
+  bei Pause/ohne Wiedergabe nur alle 60 s, am Songende nur noch 2 Warteschlangen-Abfragen pro Song.
+- Folge: Ein Handeingriff in Spotify (Skip, Pause) wird bis zu 90 s spaeter erkannt.
 - Oben rechts steht "Abfragen heute: N". Ab 3000 kommt eine Warnung im Rotations-Log.

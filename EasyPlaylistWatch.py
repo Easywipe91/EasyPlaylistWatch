@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.12"
+APP_VERSION = "1.0.13"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -725,7 +725,7 @@ class Rotation(threading.Thread):
     eine neue Runde beginnt. Stand wird nach jeder Aenderung gespeichert."""
     POLL = 3            # Grundtakt; meist wird laenger gewartet (siehe step)
     MAX_WAIT = 20       # spaetestens alle 20 s nachsehen (Handeingriffe erkennen)
-    SPAR_MAX_WAIT = 60  # Sparmodus: mitten im Song nur alle 60 s nachsehen
+    SPAR_MAX_WAIT = 90  # Sparmodus: mitten im Song nur alle 90 s nachsehen
     IDLE_WAIT = 15      # ohne Wiedergabe / bei Pause
     SPAR_IDLE_WAIT = 60
     QUEUE_BEFORE = 20   # so viele Sekunden vor Songende wird eingereiht
@@ -1112,8 +1112,8 @@ class Rotation(threading.Thread):
         # Vorschau: kommt als Naechstes ein Song, der in dieser Runde schon lief?
         phase = ("final" if remaining <= 2500 else "spät" if remaining <= 6000 else
                  "früh" if remaining <= self.QUEUE_BEFORE * 1000 else "start")
-        if self.spar and phase == "spät":
-            phase = "final" if remaining <= 2500 else "früh"  # im Sparmodus eine Queue-Abfrage weniger
+        if self.spar:  # Sparmodus: nur 2 Queue-Abfragen pro Song (Start + kurz vor Ende)
+            phase = "final" if remaining <= 2500 else "start"
         if playing and self.peek_ok and self.peeked != (uri, phase):
             self.peeked = (uri, phase)  # nur 3x pro Song in die Warteschlange schauen
             try:
@@ -1171,6 +1171,15 @@ class Rotation(threading.Thread):
         # sparsam abfragen: bis kurz vors Ende schlafen, nur am Songwechsel sekundengenau
         if not playing:
             self.next_wait = self.IDLE_WAIT
+        elif self.spar:
+            # nur noch: gelegentlich mitten im Song, dann genau 1x kurz vor Ende (Warteschlange), dann 1x zum Umschalten
+            if remaining > 2600:
+                self.next_wait = max(1, min(self.MAX_WAIT, (remaining - 2400) / 1000))
+            else:
+                self.next_wait = 1
+            if not self.cur_counted and uri in self.pool:  # "gespielt" rechtzeitig erkennen
+                need = min(self.MIN_PLAY_MS, dur // 2) - prog
+                self.next_wait = min(self.next_wait, max(1, need / 1000 + 0.5))
         elif remaining > (self.QUEUE_BEFORE + 1) * 1000:
             self.next_wait = min(self.MAX_WAIT, (remaining - self.QUEUE_BEFORE * 1000) / 1000)
         elif remaining > 6000:
@@ -1179,7 +1188,7 @@ class Rotation(threading.Thread):
             self.next_wait = max(1, (remaining - 2400) / 1000)  # Sparmodus: weniger Abfragen am Songende
         else:
             self.next_wait = 1
-        if playing and prog < 15000:
+        if playing and prog < 15000 and not self.spar:
             self.next_wait = min(self.next_wait, 5)  # nach Songwechsel etwas oefter schauen
         now = item.get("name", "?")
         self.status = f"{self.progress()} · {'läuft' if playing else 'pausiert'}: {now}"
