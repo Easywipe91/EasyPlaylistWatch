@@ -109,14 +109,15 @@ def _run_key_exists():
 
 def _run_key_set(enable):
     import winreg
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if enable:
+    if enable:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:  # legt den Schluessel ggf. an
             winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, autostart_command())
-        else:
-            try:
-                winreg.DeleteValue(k, APP)
-            except FileNotFoundError:
-                pass
+        return
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, APP)
+    except FileNotFoundError:
+        pass  # Schluessel oder Eintrag gibt es nicht -> nichts zu tun
 
 
 def _task_xml():
@@ -1836,8 +1837,9 @@ def selftest():
             res.append(_run_hidden(["schtasks", "/query", "/tn", TASK_NAME, "/v", "/fo", "list"])[1][:1500])
             res.append("aus: " + autostart_set(False))
             res.append(f"Aufgabe vorhanden: {task_exists()}")
-        except Exception as e:
-            res.append(f"FEHLER: {e!r}")
+        except Exception:
+            import traceback
+            res.append("FEHLER: " + traceback.format_exc())
         with open(os.path.join(BASE_DIR, "selftest_autostart.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(res))
         sys.exit(0)
