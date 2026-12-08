@@ -202,3 +202,14 @@ SPARMODUS (Standard, Haekchen neben "Runde zuruecksetzen")
   bei Pause/ohne Wiedergabe nur alle 60 s, am Songende nur noch 2 Warteschlangen-Abfragen pro Song.
 - Folge: Ein Handeingriff in Spotify (Skip, Pause) wird bis zu 90 s spaeter erkannt.
 - Oben rechts steht "Abfragen heute: N". Ab 3000 kommt eine Warnung im Rotations-Log.
+
+EXTREM SPAREN (Standard, Haekchen neben "Sparmodus")
+- Rund 5 Abfragen pro Song (ca. 1,5 pro Minute insgesamt):
+  1x beim Songstart (Wiedergabe, Warteschlange lesen, naechsten Song einreihen),
+  1x kurz vor Songende (Wiedergabe + Warteschlange pruefen, bei Bedarf sofort wechseln).
+  Bei kurzen Songs (unter 2,5 Min.) entfaellt die Warteschlangen-Abfrage am Start.
+- Playlist-Log und Playlist-Pruefung teilen sich eine Abfrage alle 10 Minuten.
+- Folgen: Ein Skip oder eine Pause direkt in Spotify wird erst am Songende bemerkt.
+  Ein in Spotify geskippter Song zaehlt als gespielt. Bei mehrfachem schnellem Skippen in
+  Spotify kann kurz ein schon gespielter Song laufen. Die Tool-Buttons wirken sofort.
+- Haekchen weg = normaler Sparmodus (ca. 3 Abfragen pro Minute).
