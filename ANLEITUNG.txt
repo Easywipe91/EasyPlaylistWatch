@@ -213,3 +213,8 @@ EXTREM SPAREN (Standard, Haekchen neben "Sparmodus")
   Ein in Spotify geskippter Song zaehlt als gespielt. Bei mehrfachem schnellem Skippen in
   Spotify kann kurz ein schon gespielter Song laufen. Die Tool-Buttons wirken sofort.
 - Haekchen weg = normaler Sparmodus (ca. 3 Abfragen pro Minute).
+
+GESPIELT-ZEIT GENAU (Haekchen "Gespielt-Zeit genau", Standard aus)
+- Nur fuer Extrem sparen. Das Tool sieht genau dann nach, wenn die eingestellte Zeit
+  (z. B. 30 s) erreicht ist: 6 statt 5 Abfragen pro Song (ca. 1,7 pro Minute).
+- Ein in Spotify geskippter Song zaehlt nur, wenn er die Zeit wirklich gelaufen ist.

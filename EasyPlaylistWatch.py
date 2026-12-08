@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.14"
+APP_VERSION = "1.0.15"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -739,10 +739,11 @@ class Rotation(threading.Thread):
     SPAR_REFRESH = 300
     MIN_PLAY_MS = 30000 # ab 30 s (oder halber Laufzeit) gilt ein Song als gespielt
 
-    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False, spar=True, extreme=False):
+    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False, spar=True, extreme=False, exact=False):
         super().__init__(daemon=True)
         self.sp, self.pid, self.out = sp, pid, out
         self.extreme = extreme
+        self.exact = exact  # Extrem sparen + Haekchen: nach der Mindest-Spielzeit gezielt nachsehen
         self.spar = spar or extreme
         if self.spar:
             self.MAX_WAIT, self.IDLE_WAIT, self.REFRESH = self.SPAR_MAX_WAIT, self.SPAR_IDLE_WAIT, self.SPAR_REFRESH
@@ -1051,6 +1052,8 @@ class Rotation(threading.Thread):
         restarted = uri == self.cur and prog + 5000 < self.last_prog  # gleicher Song nochmal
         # wie weit lief der vorige Song wirklich? (letzter Stand + Zeit seitdem)
         prev_est = self.last_prog + ((time.time() - self.last_seen) * 1000 if self.last_playing else 0)
+        if self.extreme and self.exact:
+            prev_est = self.last_prog  # nur was wirklich gesehen wurde, nicht hochrechnen
         prev_dur = self.last_dur
         self.last_prog, self.last_seen, self.last_playing, self.last_dur = prog, time.time(), playing, dur
         if restarted:
@@ -1193,6 +1196,10 @@ class Rotation(threading.Thread):
                 self.next_wait = max(1, min(self.MAX_WAIT, (remaining - 2400) / 1000))
             else:
                 self.next_wait = max(1.0, remaining / 1000 + 0.4)  # gleich nach dem Songwechsel nachsehen
+            if self.exact and not self.cur_counted and uri in self.pool:
+                need = min(self.MIN_PLAY_MS, dur // 2) - prog  # genau dann nachsehen, wenn der Song "gespielt" ist
+                if need > 0:
+                    self.next_wait = min(self.next_wait, max(1.0, need / 1000 + 0.5))
         elif self.spar:
             # nur noch: gelegentlich mitten im Song, dann genau 1x kurz vor Ende (Warteschlange), dann 1x zum Umschalten
             if remaining > 2600:
@@ -1437,6 +1444,9 @@ class App(tk.Tk):
                         command=self.on_spar_changed).pack(side="left", padx=(0, 6))
         self.spar2_var = tk.BooleanVar(value=self.cfg.get("spar2", True))
         ttk.Checkbutton(rot, text="Extrem sparen", variable=self.spar2_var,
+                        command=self.on_spar_changed).pack(side="left", padx=(0, 6))
+        self.exact_var = tk.BooleanVar(value=self.cfg.get("exact", False))
+        ttk.Checkbutton(rot, text="Gespielt-Zeit genau", variable=self.exact_var,
                         command=self.on_spar_changed).pack(side="left", padx=(0, 10))
         ttk.Button(rot, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
         ttk.Button(rot, text="Verlauf abgleichen", command=self.scan_history).pack(side="left", padx=(6, 0))
@@ -1764,7 +1774,8 @@ class App(tk.Tk):
         self.cfg["rotation_on"] = True
         self.save_cfg()
         self.rotation = Rotation(sp, pid, self.out, self.skip_var.get(), start_playback=manual,
-                                 spar=self.spar_var.get(), extreme=self.spar2_var.get())
+                                 spar=self.spar_var.get(), extreme=self.spar2_var.get(),
+                                 exact=self.exact_var.get())
         sp.snapshot_ttl = 540 if self.spar2_var.get() else 0
         self.rotation.MIN_PLAY_MS = self.min_play_s() * 1000
         self.rotation.start()
@@ -1894,6 +1905,7 @@ class App(tk.Tk):
                         min_play_s=self.min_play_s(), interval_v=2,
                         spar=self.spar_var.get() if hasattr(self, "spar_var") else True,
                         spar2=self.spar2_var.get() if hasattr(self, "spar2_var") else True,
+                        exact=self.exact_var.get() if hasattr(self, "exact_var") else False,
                         start_in_tray=self.start_tray_var.get() if hasattr(self, "start_tray_var") else True)
         save_json(CONFIG_FILE, self.cfg)
 
