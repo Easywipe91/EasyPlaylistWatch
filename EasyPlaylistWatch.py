@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.15"
+APP_VERSION = "1.0.16"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -1363,102 +1363,85 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP} v{APP_VERSION}")
-        self.geometry("1150x680")
-        self.minsize(600, 380)
+        self.geometry("1100x660")
+        self.minsize(820, 520)
         self.cfg = load_json(CONFIG_FILE, {})
         self.out = queue.Queue()
         self.watcher = None
         self.rotation = None
         self._sp = None
 
-        frm = ttk.Frame(self, padding=8)
-        frm.pack(fill="x")
-        ttk.Label(frm, text="Client ID:").grid(row=0, column=0, sticky="w")
+        self.skip_var = tk.BooleanVar(value=self.cfg.get("skip_counts", False))
         self.client_var = tk.StringVar(value=self.cfg.get("client_id", ""))
-        ttk.Entry(frm, textvariable=self.client_var, width=45).grid(row=0, column=1, sticky="we", padx=4)
-        self.login_btn = ttk.Button(frm, text="Bei Spotify einloggen", command=self.do_login)
-        self.login_btn.grid(row=0, column=2, padx=4)
-
-        ttk.Label(frm, text="Playlist-Link:").grid(row=1, column=0, sticky="w", pady=4)
         self.pl_var = tk.StringVar(value=self.cfg.get("playlist", ""))
-        ttk.Entry(frm, textvariable=self.pl_var, width=45).grid(row=1, column=1, sticky="we", padx=4)
-        iv = ttk.Frame(frm)
-        iv.grid(row=1, column=2, sticky="w")
-        ttk.Label(iv, text="Intervall (s):").pack(side="left")
         if self.cfg.get("interval_v") != 2:  # einmalig: neuer Standard 5 Min. (weniger Abfragen)
             self.cfg["interval"] = max(300, int(self.cfg.get("interval", 300) or 300))
             self.cfg["interval_v"] = 2
         self.int_var = tk.StringVar(value=str(self.cfg.get("interval", 300)))
-        ttk.Spinbox(iv, from_=15, to=3600, increment=60, textvariable=self.int_var, width=6).pack(side="left", padx=4)
-        frm.columnconfigure(1, weight=1)
-
-        bar = ttk.Frame(self, padding=(8, 0))
-        bar.pack(fill="x")
-        self.start_btn = ttk.Button(bar, text="▶ Start", command=self.toggle)
-        self.start_btn.pack(side="left")
-        ttk.Button(bar, text="Log-Ordner öffnen", command=lambda: os.startfile(BASE_DIR) if hasattr(os, "startfile") else None).pack(side="left", padx=6)
-        ttk.Button(bar, text="Verbindung prüfen", command=self.diagnose).pack(side="left", padx=(0, 6))
-        self.upd_btn = ttk.Button(bar, text="Nach Updates suchen", command=lambda: self.check_updates(manual=True))
-        self.upd_btn.pack(side="left", padx=(0, 6))
-        self.tray_btn = ttk.Button(bar, text="Ins Tray", command=self.hide_to_tray)
-        self.tray_btn.pack(side="left")
-        self.usage_lbl = ttk.Label(bar, text="")
-        self.usage_lbl.pack(side="right")
-        self.status = ttk.Label(bar, text="")
-        self.status.pack(side="right")
-
-        opts = ttk.Frame(self, padding=(8, 6, 8, 0))
-        opts.pack(fill="x")
-        self.auto_var = tk.BooleanVar(value=autostart_get())
-        ttk.Checkbutton(opts, text="Mit Windows starten",
-                        variable=self.auto_var, command=self.toggle_autostart).pack(side="left")
-        self.start_tray_var = tk.BooleanVar(value=self.cfg.get("start_in_tray", True))
-        ttk.Checkbutton(opts, text="…dabei im Tray starten (sonst Fenster offen)",
-                        variable=self.start_tray_var, command=self.save_cfg).pack(side="left", padx=(4, 12))
-        self.close_tray_var = tk.BooleanVar(value=self.cfg.get("close_to_tray", True))
-        ttk.Checkbutton(opts, text="Schließen/Minimieren → ins Tray",
-                        variable=self.close_tray_var, command=self.save_cfg).pack(side="left", padx=12)
-        self.dark_var = tk.BooleanVar(value=self.cfg.get("dark", True))
-        ttk.Checkbutton(opts, text="Dunkles Design", variable=self.dark_var,
-                        command=self.on_theme_changed).pack(side="right")
-
-        rot = ttk.LabelFrame(self, text="Rotation – jeder Song genau einmal, dann neu gemischt", padding=6)
-        rot.pack(fill="x", padx=8, pady=(8, 0))
-        self.rot_btn = ttk.Button(rot, text="▶ Rotation starten", command=self.toggle_rotation)
-        self.rot_btn.pack(side="left")
-        ttk.Button(rot, text="⏯ Play/Pause", width=12, command=lambda: self.player_cmd("playpause")).pack(side="left", padx=(8, 2))
-        ttk.Button(rot, text="⏭ Skip", width=8, command=lambda: self.player_cmd("skip")).pack(side="left", padx=(2, 8))
-        self.skip_var = tk.BooleanVar(value=self.cfg.get("skip_counts", False))
-        ttk.Checkbutton(rot, text="Übersprungene zählen als gespielt", variable=self.skip_var,
-                        command=self.on_skip_changed).pack(side="left", padx=10)
-        ttk.Label(rot, text="Zählt als gespielt nach").pack(side="left")
         self.minplay_var = tk.StringVar(value=str(self.cfg.get("min_play_s", 30)))
-        mp = ttk.Spinbox(rot, from_=5, to=300, increment=5, textvariable=self.minplay_var, width=4,
-                         command=self.on_minplay_changed)
-        mp.pack(side="left", padx=(4, 2))
-        mp.bind("<FocusOut>", lambda e: self.on_minplay_changed())
-        mp.bind("<Return>", lambda e: self.on_minplay_changed())
-        ttk.Label(rot, text="s").pack(side="left", padx=(0, 10))
         self.spar_var = tk.BooleanVar(value=self.cfg.get("spar", True))
-        ttk.Checkbutton(rot, text="Sparmodus", variable=self.spar_var,
-                        command=self.on_spar_changed).pack(side="left", padx=(0, 6))
         self.spar2_var = tk.BooleanVar(value=self.cfg.get("spar2", True))
-        ttk.Checkbutton(rot, text="Extrem sparen", variable=self.spar2_var,
-                        command=self.on_spar_changed).pack(side="left", padx=(0, 6))
         self.exact_var = tk.BooleanVar(value=self.cfg.get("exact", False))
-        ttk.Checkbutton(rot, text="Gespielt-Zeit genau", variable=self.exact_var,
-                        command=self.on_spar_changed).pack(side="left", padx=(0, 10))
-        ttk.Button(rot, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
-        ttk.Button(rot, text="Verlauf abgleichen", command=self.scan_history).pack(side="left", padx=(6, 0))
-        self.rot_status = ttk.Label(rot, text="aus")
-        self.rot_status.pack(side="left", padx=10)
+        self.auto_var = tk.BooleanVar(value=autostart_get())
+        self.start_tray_var = tk.BooleanVar(value=self.cfg.get("start_in_tray", True))
+        self.close_tray_var = tk.BooleanVar(value=self.cfg.get("close_to_tray", True))
+        self.dark_var = tk.BooleanVar(value=self.cfg.get("dark", True))
 
-        paned = ttk.PanedWindow(self, orient="horizontal")
-        paned.pack(fill="both", expand=True, padx=8, pady=8)
-        tabs = ttk.Notebook(paned)
-        paned.add(tabs, weight=3)
+        # ---- Kopfzeile: Steuerung der Rotation + Fortschritt
+        head = ttk.Frame(self, padding=(10, 10, 10, 6))
+        head.pack(fill="x")
+        self.rot_btn = ttk.Button(head, text="▶ Rotation starten", width=20, command=self.toggle_rotation)
+        self.rot_btn.pack(side="left")
+        ttk.Button(head, text="⏯ Play/Pause", width=13, command=lambda: self.player_cmd("playpause")).pack(side="left", padx=(8, 2))
+        ttk.Button(head, text="⏭ Skip", width=8, command=lambda: self.player_cmd("skip")).pack(side="left", padx=2)
+        info = ttk.Frame(head)
+        info.pack(side="left", fill="x", expand=True, padx=(14, 0))
+        self.rot_status = ttk.Label(info, text="aus", anchor="w")
+        self.rot_status.pack(fill="x")
+        self.rot_bar = ttk.Progressbar(info, orient="horizontal", mode="determinate", maximum=100)
+        self.rot_bar.pack(fill="x", pady=(3, 0))
 
-        side = ttk.Frame(paned)
+        # ---- Statusleiste unten (zuerst packen, damit sie immer sichtbar bleibt)
+        sbar = ttk.Frame(self, padding=(10, 4))
+        sbar.pack(side="bottom", fill="x")
+        self.status = ttk.Label(sbar, text="")
+        self.status.pack(side="left")
+        ttk.Label(sbar, text="  ·  ").pack(side="left")
+        self.usage_lbl = ttk.Label(sbar, text="")
+        self.usage_lbl.pack(side="left")
+        self.tray_btn = ttk.Button(sbar, text="Ins Tray", command=self.hide_to_tray)
+        self.tray_btn.pack(side="right")
+        self.upd_btn = ttk.Button(sbar, text="Nach Updates suchen", command=lambda: self.check_updates(manual=True))
+        self.upd_btn.pack(side="right", padx=6)
+        ttk.Label(sbar, text=f"v{APP_VERSION}").pack(side="right", padx=(0, 6))
+
+        # ---- Reiter
+        tabs = ttk.Notebook(self)
+        tabs.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.texts = {}
+        self._played_sig = None
+
+        def make_log(parent, key, path):
+            box = ttk.Frame(parent)
+            t = tk.Text(box, font=("Consolas", 10), state="disabled", wrap="none")
+            vsb = ttk.Scrollbar(box, orient="vertical", command=t.yview)
+            vsb.pack(side="right", fill="y")
+            t.pack(side="left", fill="both", expand=True)
+            t.configure(yscrollcommand=vsb.set)
+            t.tag_config("add", foreground="#1a7f37")
+            t.tag_config("del", foreground="#c62828")
+            t.tag_config("err", foreground="#b26a00")
+            t.tag_config("round", foreground="#3949ab")
+            self.texts[key] = t
+            return box
+
+        # Reiter 1: Rotation (Log links, gespielte Songs rechts)
+        rtab = ttk.Frame(tabs, padding=(0, 6, 0, 0))
+        tabs.add(rtab, text="Rotation")
+        paned = ttk.PanedWindow(rtab, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+        paned.add(make_log(paned, "rot", ROT_LOG_FILE), weight=3)
+        side = ttk.Frame(paned, padding=(8, 0, 0, 0))
         paned.add(side, weight=1)
         self.side_head = ttk.Label(side, text="Diese Runde gespielt", font=("Segoe UI", 9, "bold"))
         self.side_head.pack(anchor="w", pady=(0, 4))
@@ -1469,21 +1452,92 @@ class App(tk.Tk):
         self.played_list.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.played_list.pack(side="left", fill="both", expand=True)
-        self._played_sig = None
-        self.texts = {}
-        for key, title, path in (("pl", "Playlist-Änderungen", LOG_FILE), ("rot", "Rotation (gespielt)", ROT_LOG_FILE)):
-            box = ttk.Frame(tabs)
-            t = tk.Text(box, font=("Consolas", 10), state="disabled", wrap="none")
-            vsb = ttk.Scrollbar(box, orient="vertical", command=t.yview)  # ttk: laesst sich einfaerben
-            vsb.pack(side="right", fill="y")
-            t.pack(side="left", fill="both", expand=True)
-            t.configure(yscrollcommand=vsb.set)
-            t.tag_config("add", foreground="#1a7f37")
-            t.tag_config("del", foreground="#c62828")
-            t.tag_config("err", foreground="#b26a00")
-            t.tag_config("round", foreground="#3949ab")
-            tabs.add(box, text=title)
-            self.texts[key] = t
+
+        # Reiter 2: Playlist-Änderungen
+        ptab = ttk.Frame(tabs, padding=(0, 6, 0, 0))
+        tabs.add(ptab, text="Playlist-Änderungen")
+        ptool = ttk.Frame(ptab)
+        ptool.pack(fill="x", pady=(0, 6))
+        self.start_btn = ttk.Button(ptool, text="▶ Start", width=10, command=self.toggle)
+        self.start_btn.pack(side="left")
+        ttk.Label(ptool, text="Überwacht die Playlist auf hinzugefügte/entfernte Songs").pack(side="left", padx=10)
+        make_log(ptab, "pl", LOG_FILE).pack(fill="both", expand=True)
+
+        # Reiter 3: Einstellungen (4 Karten, 2x2)
+        stab = ttk.Frame(tabs, padding=10)
+        tabs.add(stab, text="Einstellungen")
+        stab.columnconfigure(0, weight=1, uniform="c")
+        stab.columnconfigure(1, weight=1, uniform="c")
+        HINT = 400  # Zeilenumbruch der Hinweistexte, damit nichts aus der Karte läuft
+
+        def card(title, r, c):
+            f = ttk.LabelFrame(stab, text=title, padding=10)
+            f.grid(row=r, column=c, sticky="nsew", padx=(0, 8) if c == 0 else (8, 0),
+                   pady=(0, 10) if r == 0 else 0)
+            f.columnconfigure(0, weight=1)
+            return f
+
+        # Karte: Verbindung
+        k = card("Verbindung", 0, 0)
+        ttk.Label(k, text="Client ID").grid(row=0, column=0, sticky="w")
+        ttk.Entry(k, textvariable=self.client_var).grid(row=1, column=0, sticky="we", pady=(0, 6))
+        ttk.Label(k, text="Playlist-Link").grid(row=2, column=0, sticky="w")
+        ttk.Entry(k, textvariable=self.pl_var).grid(row=3, column=0, sticky="we", pady=(0, 8))
+        kb = ttk.Frame(k)
+        kb.grid(row=4, column=0, sticky="w")
+        self.login_btn = ttk.Button(kb, text="Bei Spotify einloggen", command=self.do_login)
+        self.login_btn.pack(side="left")
+        ttk.Button(kb, text="Verbindung prüfen", command=self.diagnose).pack(side="left", padx=6)
+
+        # Karte: Rotation
+        k = card("Rotation", 0, 1)
+        ttk.Checkbutton(k, text="Übersprungene Songs zählen als gespielt", variable=self.skip_var,
+                        command=self.on_skip_changed).grid(row=0, column=0, sticky="w")
+        mrow = ttk.Frame(k)
+        mrow.grid(row=1, column=0, sticky="w", pady=(4, 8))
+        ttk.Label(mrow, text="Song zählt als gespielt nach").pack(side="left")
+        mp = ttk.Spinbox(mrow, from_=5, to=300, increment=5, textvariable=self.minplay_var, width=4,
+                         command=self.on_minplay_changed)
+        mp.pack(side="left", padx=4)
+        mp.bind("<FocusOut>", lambda e: self.on_minplay_changed())
+        mp.bind("<Return>", lambda e: self.on_minplay_changed())
+        ttk.Label(mrow, text="Sekunden").pack(side="left")
+        ttk.Checkbutton(k, text="Sparmodus (weniger Spotify-Abfragen)", variable=self.spar_var,
+                        command=self.on_spar_changed).grid(row=2, column=0, sticky="w")
+        ttk.Checkbutton(k, text="Extrem sparen (ca. 5 Abfragen pro Song)", variable=self.spar2_var,
+                        command=self.on_spar_changed).grid(row=3, column=0, sticky="w", padx=(22, 0))
+        ttk.Checkbutton(k, text="Gespielt-Zeit genau (1 Abfrage mehr)", variable=self.exact_var,
+                        command=self.on_spar_changed).grid(row=4, column=0, sticky="w", padx=(44, 0))
+        kb = ttk.Frame(k)
+        kb.grid(row=5, column=0, sticky="w", pady=(10, 0))
+        ttk.Button(kb, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
+        ttk.Button(kb, text="Verlauf abgleichen", command=self.scan_history).pack(side="left", padx=6)
+
+        # Karte: Playlist-Log
+        k = card("Playlist-Log", 1, 0)
+        irow = ttk.Frame(k)
+        irow.grid(row=0, column=0, sticky="w")
+        ttk.Label(irow, text="Änderungen prüfen alle").pack(side="left")
+        ttk.Spinbox(irow, from_=15, to=3600, increment=60, textvariable=self.int_var, width=6).pack(side="left", padx=4)
+        ttk.Label(irow, text="Sekunden").pack(side="left")
+        ttk.Label(k, text="Bei „Extrem sparen“ wird mindestens alle 600 Sekunden geprüft.",
+                  wraplength=HINT, justify="left").grid(row=1, column=0, sticky="w", pady=(6, 8))
+        ttk.Button(k, text="Log-Ordner öffnen",
+                   command=lambda: os.startfile(BASE_DIR) if hasattr(os, "startfile") else None
+                   ).grid(row=2, column=0, sticky="w")
+
+        # Karte: Windows und Design
+        k = card("Windows und Design", 1, 1)
+        ttk.Checkbutton(k, text="Mit Windows starten", variable=self.auto_var,
+                        command=self.toggle_autostart).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(k, text="Dabei im Tray starten", variable=self.start_tray_var,
+                        command=self.save_cfg).grid(row=1, column=0, sticky="w", padx=(22, 0))
+        ttk.Checkbutton(k, text="Schließen/Minimieren → ins Tray", variable=self.close_tray_var,
+                        command=self.save_cfg).grid(row=2, column=0, sticky="w")
+        ttk.Checkbutton(k, text="Dunkles Design", variable=self.dark_var,
+                        command=self.on_theme_changed).grid(row=3, column=0, sticky="w")
+
+        for key, path in (("pl", LOG_FILE), ("rot", ROT_LOG_FILE)):
             try:  # letzte Zeilen der Logdatei anzeigen
                 with open(path, encoding="utf-8") as f:
                     for line in f.readlines()[-200:]:
@@ -1621,6 +1675,8 @@ class App(tk.Tk):
         st.configure("Horizontal.TScrollbar", background=c["panel"], troughcolor=c["bg"],
                      bordercolor=c["bg"], arrowcolor=c["muted"])
         st.configure("TPanedwindow", background=c["border"])
+        st.configure("Horizontal.TProgressbar", background=c["accent"], troughcolor=c["field"],
+                     bordercolor=c["border"], lightcolor=c["accent"], darkcolor=c["accent"])
         self.configure(bg=c["bg"])
         self.option_add("*TCombobox*Listbox.background", c["field"])
         for t in self.texts.values():
@@ -1859,8 +1915,15 @@ class App(tk.Tk):
                 self.append(msg)
         if self.rotation:
             self.rot_status.config(text=self.rotation.status)
+            try:
+                r = self.rotation
+                done = len([u for u in r.played if u in r.pool])
+                self.rot_bar.config(value=100 * done / len(r.pool) if r.pool else 0)
+            except Exception:
+                pass
         else:
             self.rot_status.config(text="aus")
+            self.rot_bar.config(value=0)
         self.update_usage()
         self.update_played_list()
         while not self.cmds.empty():
