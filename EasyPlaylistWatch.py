@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -786,6 +786,7 @@ class Rotation(threading.Thread):
         self.unplayable = set(st.get("unplayable", []))  # Songs, die Spotify nicht abspielt
         self.unplayable_logged = set()
         self.fails = collections.Counter()   # wie oft ein Song "verschwunden" ist
+        self.mismatch = collections.Counter()  # eingereiht, aber etwas anderes lief
         self.suspect = None                  # eingereiht, aber nicht gekommen -> pruefen
         self.pending = collections.Counter(st.get("pending", {}) if isinstance(st.get("pending"), dict) else {})
         if self.queued_uri and not self.pending[self.queued_uri]:
@@ -857,6 +858,7 @@ class Rotation(threading.Thread):
     @staticmethod
     def song_key(title, artist):
         t = re.sub(r"\s*[\(\[].*?[\)\]]|\s+-\s+.*$", "", (title or "").lower()).strip()
+        t = re.sub(r"[\W_]+", "", t) or t  # Satzzeichen/Leerzeichen egal ("P: Machinery" = "p:Machinery")
         return t, (artist or "").lower().split(",")[0].strip()
 
     def norm(self, item):
@@ -1079,6 +1081,10 @@ class Rotation(threading.Thread):
                 self.song_failed(self.jumped, "Direktstart wurde ignoriert")
                 self.jumped = None
             elif self.queued_uri and uri != self.queued_uri and self.queued_after == self.cur:
+                self.mismatch[self.queued_uri] += 1
+                if self.mismatch[self.queued_uri] >= 2:  # 2x kam etwas anderes statt dieses Songs
+                    self.song_failed(self.queued_uri, "Spotify spielt stattdessen etwas anderes")
+                    self.song_failed(self.queued_uri, "Spotify spielt stattdessen etwas anderes")
                 self.suspect = self.queued_uri  # gleich in der Warteschlange nachsehen, ob er noch drin ist
             if uri == self.jumped:
                 self.jumped = None
