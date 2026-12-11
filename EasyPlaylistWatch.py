@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.17"
+APP_VERSION = "1.0.18"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -859,7 +859,8 @@ class Rotation(threading.Thread):
     def song_key(title, artist):
         t = re.sub(r"\s*[\(\[].*?[\)\]]|\s+-\s+.*$", "", (title or "").lower()).strip()
         t = re.sub(r"[\W_]+", "", t) or t  # Satzzeichen/Leerzeichen egal ("P: Machinery" = "p:Machinery")
-        return t, (artist or "").lower().split(",")[0].strip()
+        names = sorted(a.strip() for a in (artist or "").lower().split(",") if a.strip())
+        return t, ",".join(names)  # Reihenfolge der Kuenstler egal
 
     def norm(self, item):
         """Spotify spielt manchmal eine Ersatz-Version (anderes Land, Musikvideo, Remaster)
@@ -871,7 +872,13 @@ class Rotation(threading.Thread):
         if linked in self.pool:
             return linked
         artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
-        return self.by_key.get(self.song_key(item.get("name"), artists), uri)
+        key = self.song_key(item.get("name"), artists)
+        if key in self.by_key:
+            return self.by_key[key]
+        same = {u for k, u in self.by_key.items() if k[0] == key[0] and k[0]}
+        if len(same) == 1:  # gleicher Titel, nur Kuenstlerangabe weicht ab -> derselbe Song
+            return next(iter(same))
+        return uri
 
     def backfill(self, since, manual=False):
         """Songs nachtragen, die liefen, waehrend das Tool pausiert war (Sperre, aus, offline)."""
