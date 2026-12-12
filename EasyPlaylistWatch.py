@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.19"
+APP_VERSION = "1.0.20"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -1401,6 +1401,7 @@ class App(tk.Tk):
             self.cfg["interval_v"] = 2
         self.int_var = tk.StringVar(value=str(self.cfg.get("interval", 300)))
         self.minplay_var = tk.StringVar(value=str(self.cfg.get("min_play_s", 30)))
+        self.keep_var = tk.StringVar(value=str(self.cfg.get("keep_back", 200)))
         self.spar_var = tk.BooleanVar(value=self.cfg.get("spar", True))
         self.spar2_var = tk.BooleanVar(value=self.cfg.get("spar2", True))
         self.exact_var = tk.BooleanVar(value=self.cfg.get("exact", False))
@@ -1530,8 +1531,17 @@ class App(tk.Tk):
                         command=self.on_spar_changed).grid(row=3, column=0, sticky="w", padx=(22, 0))
         ttk.Checkbutton(k, text="Gespielt-Zeit genau (1 Abfrage mehr)", variable=self.exact_var,
                         command=self.on_spar_changed).grid(row=4, column=0, sticky="w", padx=(44, 0))
+        krow = ttk.Frame(k)
+        krow.grid(row=5, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(krow, text="Neue Runde: die letzten").pack(side="left")
+        kp = ttk.Spinbox(krow, from_=0, to=1000, increment=10, textvariable=self.keep_var, width=5,
+                         command=self.on_keep_changed)
+        kp.pack(side="left", padx=4)
+        kp.bind("<FocusOut>", lambda e: self.on_keep_changed())
+        kp.bind("<Return>", lambda e: self.on_keep_changed())
+        ttk.Label(krow, text="Songs erst hinten einreihen").pack(side="left")
         kb = ttk.Frame(k)
-        kb.grid(row=5, column=0, sticky="w", pady=(10, 0))
+        kb.grid(row=6, column=0, sticky="w", pady=(10, 0))
         ttk.Button(kb, text="Runde zurücksetzen", command=self.reset_rotation).pack(side="left")
         ttk.Button(kb, text="Verlauf abgleichen", command=self.scan_history).pack(side="left", padx=6)
 
@@ -1856,6 +1866,7 @@ class App(tk.Tk):
                                  exact=self.exact_var.get())
         sp.snapshot_ttl = 540 if self.spar2_var.get() else 0
         self.rotation.MIN_PLAY_MS = self.min_play_s() * 1000
+        self.rotation.KEEP_BACK = self.keep_back()
         self.rotation.start()
         self.rot_btn.config(text="■ Rotation stoppen")
 
@@ -1869,6 +1880,17 @@ class App(tk.Tk):
             return min(300, max(5, int(self.minplay_var.get())))
         except (ValueError, AttributeError):
             return 30
+
+    def keep_back(self):
+        try:
+            return min(1000, max(0, int(self.keep_var.get())))
+        except (ValueError, AttributeError):
+            return 200
+
+    def on_keep_changed(self):
+        if self.rotation:
+            self.rotation.KEEP_BACK = self.keep_back()
+        self.save_cfg()
 
     def on_minplay_changed(self):
         if self.rotation:
@@ -1988,6 +2010,7 @@ class App(tk.Tk):
                         interval=self.interval(), close_to_tray=self.close_tray_var.get(),
                         skip_counts=self.skip_var.get() if hasattr(self, "skip_var") else False,
                         min_play_s=self.min_play_s(), interval_v=2,
+                        keep_back=self.keep_back() if hasattr(self, "keep_var") else 200,
                         spar=self.spar_var.get() if hasattr(self, "spar_var") else True,
                         spar2=self.spar2_var.get() if hasattr(self, "spar2_var") else True,
                         exact=self.exact_var.get() if hasattr(self, "exact_var") else False,
