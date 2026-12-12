@@ -25,7 +25,7 @@ import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.18"
+APP_VERSION = "1.0.19"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -732,6 +732,7 @@ class Rotation(threading.Thread):
     POLL = 3            # Grundtakt; meist wird laenger gewartet (siehe step)
     MAX_WAIT = 20       # spaetestens alle 20 s nachsehen (Handeingriffe erkennen)
     SPAR_MAX_WAIT = 90  # Sparmodus: mitten im Song nur alle 90 s nachsehen
+    KEEP_BACK = 200     # so viele zuletzt gespielte Songs kommen in der neuen Runde erst hinten
     IDLE_WAIT = 15      # ohne Wiedergabe / bei Pause
     SPAR_IDLE_WAIT = 60
     QUEUE_BEFORE = 20   # so viele Sekunden vor Songende wird eingereiht
@@ -976,13 +977,21 @@ class Rotation(threading.Thread):
         if announce:
             self.log(f"■ Runde {self.round} abgeschlossen – alle {len(self.pool)} Songs liefen")
         self.round += 1
+        # die zuletzt gespielten Songs der alten Runde kommen erst ganz hinten in die neue Runde
+        keep = min(self.KEEP_BACK, len(self.pool) // 2)
+        recent = [u for u in self.played if u in self.pool][-keep:] if keep and announce else []
         self.played = []
         self.round_started = time.time()
-        self.order = self.pool[:]
-        for i in range(len(self.order) - 1, 0, -1):  # Fisher-Yates
-            j = secrets.randbelow(i + 1)
-            self.order[i], self.order[j] = self.order[j], self.order[i]
-        self.log(f"▶ Runde {self.round} beginnt ({len(self.pool)} Songs, neu gemischt)")
+
+        def shuffled(items):
+            items = list(items)
+            for i in range(len(items) - 1, 0, -1):  # Fisher-Yates
+                j = secrets.randbelow(i + 1)
+                items[i], items[j] = items[j], items[i]
+            return items
+        rs = set(recent)
+        self.order = shuffled(u for u in self.pool if u not in rs) + shuffled(recent)
+        self.log(f"▶ Runde {self.round} beginnt ({len(self.pool)} Songs, neu gemischt, die letzten {len(recent)} der alten Runde kommen erst hinten)")
         self.save()
 
     def check_round_done(self):
