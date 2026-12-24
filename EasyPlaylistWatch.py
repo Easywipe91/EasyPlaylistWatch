@@ -22,10 +22,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox, ttk
 
 APP = "EasyPlaylistWatch"
-APP_VERSION = "1.0.20"
+APP_VERSION = "1.0.21"
 GITHUB_REPO = "Easywipe91/EasyPlaylistWatch"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative "
@@ -305,6 +305,56 @@ def setup_ssl():
     return mode
 
 
+# ---------------------------------------------------------------- Spotify-App auf diesem PC
+def _spotify_titles():
+    """Fenstertitel der Spotify-App (auch minimiert/gesperrt). Nur Windows."""
+    import ctypes
+    from ctypes import wintypes as w
+    u, k = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    proc = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    u.EnumWindows.argtypes = [proc, w.LPARAM]
+    u.GetClassNameW.argtypes = u.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+    u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+    k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+    k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    titles = []
+
+    def each(hwnd, _):
+        buf = ctypes.create_unicode_buffer(512)
+        u.GetClassNameW(hwnd, buf, 512)
+        if not buf.value.startswith("Chrome_WidgetWin"):
+            return True
+        pid = w.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = k.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return True
+        size = w.DWORD(512)
+        ok = k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+        k.CloseHandle(h)
+        if ok and buf.value.lower().endswith("\\spotify.exe"):
+            u.GetWindowTextW(hwnd, buf, 512)
+            titles.append(buf.value)
+        return True
+    u.EnumWindows(proc(each), 0)
+    return titles
+
+
+def spotify_local():
+    """None = App laeuft nicht/unbekannt, "" = offen, aber still, sonst "Kuenstler - Titel".
+    Beim Abspielen steht der Song im Fenstertitel -> kostet keine Spotify-Abfrage."""
+    if os.name != "nt":
+        return None
+    try:
+        titles = _spotify_titles()
+    except Exception:
+        return None
+    if not titles:
+        return None
+    return next((t for t in titles if " - " in t and not t.startswith("Spotify")), "")
+
+
 # ---------------------------------------------------------------- Hilfen
 def load_json(path, default):
     try:
@@ -525,7 +575,10 @@ class Spotify:
                 self.usage_day, self.usage_n, self.usage_warned = today, 0, False
             self.usage_n += 1
             if self.usage_n % 25 == 0:
-                save_json(USAGE_FILE, {"day": self.usage_day, "n": self.usage_n})
+                self.save_usage()
+
+    def save_usage(self):
+        save_json(USAGE_FILE, {"day": self.usage_day, "n": self.usage_n})
 
     # --- Player
     def player_state(self):
@@ -560,6 +613,10 @@ class Spotify:
     def resume(self, device_id=None):
         self.request("PUT", "/me/player/play" + self._dev(device_id))
 
+    def transfer(self, device_id):
+        """Wiedergabe (wieder) auf dieses Geraet holen und laufen lassen."""
+        self.request("PUT", "/me/player", {"device_ids": [device_id], "play": True})
+
     def next_track(self, device_id=None):
         self.request("POST", "/me/player/next" + self._dev(device_id))
 
@@ -583,8 +640,8 @@ class Spotify:
 
     def playlist_name(self, pid):
         try:
-            return self.get(f"/playlists/{pid}?fields=name").get("name", pid)
-        except SpotifyError:
+            return (self.get(f"/playlists/{pid}?fields=name") or {}).get("name", pid)
+        except Exception:  # auch Netz weg (z.B. direkt nach dem Hochfahren)
             return pid
 
     def playlist_tracks(self, pid, progress=None):
@@ -603,8 +660,9 @@ class Spotify:
                 snap = (self.get(f"/playlists/{pid}?fields=snapshot_id") or {}).get("snapshot_id")
                 if snap:
                     self.snap_t[pid] = time.time()
-            except SpotifyError:
-                pass
+            except SpotifyError as e:
+                if cached and "Abfragelimit" not in str(e):
+                    return list(cached[1])  # kurze Stoerung: nicht deswegen alle Seiten neu laden
             if snap and cached and cached[0] == snap:
                 return list(cached[1])
             tracks = self._fetch_tracks(pid, progress)
@@ -656,9 +714,11 @@ class Spotify:
             return ""
         if uid not in self.user_names:
             try:
-                self.user_names[uid] = self.get(f"/users/{uid}").get("display_name") or uid
+                self.user_names[uid] = (self.get(f"/users/{uid}") or {}).get("display_name") or uid
             except SpotifyError:
                 self.user_names[uid] = uid
+            except Exception:  # Netz weg -> beim naechsten Mal nochmal versuchen
+                return uid
         return self.user_names[uid]
 
 
@@ -740,8 +800,10 @@ class Rotation(threading.Thread):
     SPAR_REFRESH = 300
     MIN_PLAY_MS = 30000 # ab 30 s (oder halber Laufzeit) gilt ein Song als gespielt
 
-    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False, spar=True, extreme=False, exact=False):
+    def __init__(self, sp, pid, out, skip_counts=False, start_playback=False, spar=True, extreme=False, exact=False,
+                 prev=None):
         super().__init__(daemon=True)
+        self.prev = prev         # vorige Rotation, die evtl. noch ihre letzte Abfrage beendet
         self.sp, self.pid, self.out = sp, pid, out
         self.extreme = extreme
         self.exact = exact  # Extrem sparen + Haekchen: nach der Mindest-Spielzeit gezielt nachsehen
@@ -769,6 +831,15 @@ class Rotation(threading.Thread):
         self.peek_ok = True      # /me/player/queue verfuegbar?
         self.sfile = rotation_file(pid)
         self.context = f"spotify:playlist:{pid}"
+        self.planned = 0         # geplante Wartezeit bis zur naechsten Abfrage (lange Wartezeit = kein Ausfall)
+        self.idle_from = None    # seit wann meldet Spotify keine laufende Wiedergabe
+        self.recheck = False     # nach Pause pruefen, ob unser Song noch in der Warteschlange steht
+        self.ghost = 0           # Spotify spielt am PC, meldet es aber nicht
+        self.nodev = 0
+        self.end_polls = 0
+        self.load_state()
+
+    def load_state(self):
         st = load_json(self.sfile, {})
         self.from_log = not st
         self.round = st.get("round", 1)
@@ -784,10 +855,10 @@ class Rotation(threading.Thread):
         self.round_started = st.get("round_started")  # Beginn der aktuellen Runde
         self.recent_ok = True
         # wie oft steht ein Song (von uns eingereiht) noch in Spotifys Warteschlange
-        self.unplayable = set(st.get("unplayable", []))  # Songs, die Spotify nicht abspielt
+        # Songs, die Spotify nicht abspielt (vor v1.0.21 zu streng markiert -> einmalig freigeben)
+        self.unplayable = set(st.get("unplayable", [])) if st.get("v", 1) >= 2 else set()
         self.unplayable_logged = set()
         self.fails = collections.Counter()   # wie oft ein Song "verschwunden" ist
-        self.mismatch = collections.Counter()  # eingereiht, aber etwas anderes lief
         self.suspect = None                  # eingereiht, aber nicht gekommen -> pruefen
         self.pending = collections.Counter(st.get("pending", {}) if isinstance(st.get("pending"), dict) else {})
         if self.queued_uri and not self.pending[self.queued_uri]:
@@ -815,7 +886,7 @@ class Rotation(threading.Thread):
 
     def save(self):
         save_json(self.sfile, {
-            "round": self.round, "played": self.played, "order": self.order,
+            "v": 2, "round": self.round, "played": self.played, "order": self.order,
             "queued_after": self.queued_after, "queued_uri": self.queued_uri, "last_cur": self.cur,
             "last_active": self.last_active, "round_started": self.round_started,
             "unplayable": sorted(self.unplayable),
@@ -876,8 +947,9 @@ class Rotation(threading.Thread):
         key = self.song_key(item.get("name"), artists)
         if key in self.by_key:
             return self.by_key[key]
-        same = {u for k, u in self.by_key.items() if k[0] == key[0] and k[0]}
-        if len(same) == 1:  # gleicher Titel, nur Kuenstlerangabe weicht ab -> derselbe Song
+        names = set(key[1].split(",")) - {""}
+        same = {u for k, u in self.by_key.items() if k[0] and k[0] == key[0] and names & set(k[1].split(","))}
+        if len(same) == 1:  # gleicher Titel, mindestens ein gemeinsamer Kuenstler -> derselbe Song
             return next(iter(same))
         return uri
 
@@ -926,6 +998,11 @@ class Rotation(threading.Thread):
         if not uri or uri in self.unplayable:
             return
         self.fails[uri] += 1
+        self.pending[uri] = 0
+        if self.fails[uri] == 1 and uri in self.order:  # spaeter nochmal versuchen, nicht sofort wieder
+            self.order.remove(uri)
+            self.order.append(uri)
+            self.log(f"⚠ {self.name(uri)} kam nicht ({why}) – wird später nochmal versucht")
         if self.fails[uri] >= 2:
             self.unplayable.add(uri)
             self.unplayable_logged.add(uri)
@@ -934,7 +1011,7 @@ class Rotation(threading.Thread):
                 self.pool.remove(uri)
             if uri in self.order:
                 self.order.remove(uri)
-            self.log(f"⊘ {self.name(uri)} lässt sich nicht abspielen ({why}) – wird ab jetzt ausgelassen")
+            self.log(f"⊘ {self.name(uri)} lässt sich nicht abspielen ({why}) – wird in dieser Runde ausgelassen")
             self.check_round_done()
             self.save()
 
@@ -944,6 +1021,7 @@ class Rotation(threading.Thread):
             self.status = f"lade Playlist … {n}/{total}"
         tracks = self.sp.playlist_tracks(self.pid, prog)
         pool, seen = [], set()
+        self.by_key = {}
         for t in tracks:
             if not t.get("playable", True) or t["uri"] in self.unplayable:
                 if t["uri"] not in self.unplayable_logged:
@@ -973,14 +1051,20 @@ class Rotation(threading.Thread):
         self.check_round_done()
         self.save()
 
+    def recent_songs(self):
+        keep = min(self.KEEP_BACK, len(self.pool) // 2)
+        pool = set(self.pool)
+        return [u for u in self.played if u in pool][-keep:] if keep else []
+
     def new_round(self, announce=True):
         if announce:
             self.log(f"■ Runde {self.round} abgeschlossen – alle {len(self.pool)} Songs liefen")
         self.round += 1
         # die zuletzt gespielten Songs der alten Runde kommen erst ganz hinten in die neue Runde
-        keep = min(self.KEEP_BACK, len(self.pool) // 2)
-        recent = [u for u in self.played if u in self.pool][-keep:] if keep and announce else []
+        recent = self.recent_songs() if announce else []
         self.played = []
+        self.unplayable.clear()  # neue Runde, neuer Versuch (kommen beim naechsten Playlist-Abgleich dazu)
+        self.fails.clear()
         self.round_started = time.time()
 
         def shuffled(items):
@@ -991,7 +1075,8 @@ class Rotation(threading.Thread):
             return items
         rs = set(recent)
         self.order = shuffled(u for u in self.pool if u not in rs) + shuffled(recent)
-        self.log(f"▶ Runde {self.round} beginnt ({len(self.pool)} Songs, neu gemischt, die letzten {len(recent)} der alten Runde kommen erst hinten)")
+        extra = f", die letzten {len(recent)} der alten Runde kommen erst hinten" if recent else ""
+        self.log(f"▶ Runde {self.round} beginnt ({len(self.pool)} Songs, neu gemischt{extra})")
         self.save()
 
     def check_round_done(self):
@@ -1013,20 +1098,80 @@ class Rotation(threading.Thread):
         if any(u not in self.played and u != self.cur for u in self.pool):
             return None  # es gibt noch offene Songs, sie sind nur alle ausgeschlossen
         # nur noch der aktuelle Song offen -> zufaelliger Start der naechsten Runde
-        cand = [u for u in self.pool if u not in ex]
+        recent = set(self.recent_songs())
+        cand = [u for u in self.pool if u not in ex and u not in recent] or [u for u in self.pool if u not in ex]
         return cand[secrets.randbelow(len(cand))] if cand else None
+
+    def own_device(self):
+        """Die Spotify-App auf genau diesem PC (nie Handy o.ae. starten)."""
+        host = (os.environ.get("COMPUTERNAME") or "").lower()
+        devs = (self.sp.get("/me/player/devices") or {}).get("devices", [])
+        return next((d for d in devs if host and (d.get("name") or "").lower() == host and d.get("id")), None)
+
+    def recover(self):
+        """Nach Pause/Play ueber den Sperrbildschirm spielt Spotify manchmal weiter, ohne es zu melden.
+        Dann die Wiedergabe zurueckholen. True = es wird gerade etwas unternommen."""
+        if not spotify_local():
+            self.ghost = 0
+            return False
+        self.ghost += 1
+        if self.ghost == 1:      # Meldung kommt oft nur etwas verspaetet
+            self.next_wait = 8
+        elif self.ghost in (2, 3):
+            dev = self.own_device()
+            if not dev:
+                self.log("⚠ Spotify spielt, meldet es aber nicht (PC fehlt in der Geräteliste) – "
+                         "bitte Spotify einmal schließen und neu öffnen")
+                self.ghost = 4
+                self.next_wait = 300
+            elif self.ghost == 2:
+                self.log("⚠ Spotify spielt, meldet es aber nicht – hole die Steuerung zurück")
+                self.sp.transfer(dev["id"])
+                self.next_wait = 5
+            else:
+                nxt = self.pick_next(exclude=self.cur)
+                if nxt:
+                    self.jumped = nxt
+                    self.sp.play_now(nxt, dev["id"], self.context)
+                    self.queued_after, self.queued_uri = None, nxt
+                    self.save()
+                    self.log(f"▶ Wiedergabe neu gestartet: {self.name(nxt)}")
+                self.next_wait = 5
+        else:
+            if self.ghost == 4:
+                self.log("⚠ Steuerung kam nicht zurück – bitte Spotify einmal schließen und neu öffnen")
+            if self.ghost >= 10:
+                self.ghost = 1   # nach einer Weile nochmal von vorn
+            self.next_wait = 300
+        self.status = f"{self.progress()} · Spotify meldet keine Wiedergabe"
+        return True
 
     def step(self):
         self.next_wait = self.POLL
         st = self.sp.player_state()
         item = (st or {}).get("item")
+        if not (item and st.get("is_playing")):
+            if self.idle_from is None:
+                self.idle_from = time.time()
+            self.recheck = True
+            if not self.start_playback and self.recover():
+                return
+        else:
+            self.ghost = 0
+            if self.idle_from:
+                since, self.idle_from = self.idle_from, None
+                if time.time() - since > 90:
+                    self.backfill(since)  # lief inzwischen etwas, das Spotify nicht gemeldet hat?
         if not item:
             if self.start_playback:
                 dev = self.sp.pick_device()
                 if not dev:
                     self.warn_once("nodev", "⚠ Kein Spotify-Gerät gefunden – Spotify öffnen")
                     self.status = f"{self.progress()} · warte auf Spotify"
+                    self.nodev += 1
+                    self.next_wait = 10 if self.nodev <= 3 else self.IDLE_WAIT  # nicht dauernd fragen
                     return
+                self.nodev = 0
                 if self.saved_cur or self.queued_uri:
                     # Es gab schon eine Wiedergabe (z.B. vor dem Herunterfahren): wie die Play-Taste
                     # in Spotify fortsetzen, statt einen Song neu zu starten (der evtl. noch in der
@@ -1054,6 +1199,8 @@ class Rotation(threading.Thread):
                     self.save()
                     self.log(f"▶ Wiedergabe gestartet auf \"{dev.get('name')}\": {self.name(nxt)}")
                     self.start_playback = False
+                else:
+                    self.next_wait = self.IDLE_WAIT
                 return
             self.warn_once("idle", "… keine Wiedergabe – übernehme, sobald in Spotify etwas läuft")
             self.status = f"{self.progress()} · wartet auf Wiedergabe"
@@ -1067,13 +1214,16 @@ class Rotation(threading.Thread):
         playing = st.get("is_playing")
         dev_id = (st.get("device") or {}).get("id")
 
-        restarted = uri == self.cur and prog + 5000 < self.last_prog  # gleicher Song nochmal
         # wie weit lief der vorige Song wirklich? (letzter Stand + Zeit seitdem)
         prev_est = self.last_prog + ((time.time() - self.last_seen) * 1000 if self.last_playing else 0)
+        # gleicher Song nochmal von vorn - aber nur, wenn er vorher zu Ende war (nicht beim Zurueckspulen)
+        restarted = uri == self.cur and prog < prev_est - 5000 \
+            and prev_est >= self.last_dur - 5000
         if self.extreme and self.exact:
             prev_est = self.last_prog  # nur was wirklich gesehen wurde, nicht hochrechnen
         prev_dur = self.last_dur
         self.last_prog, self.last_seen, self.last_playing, self.last_dur = prog, time.time(), playing, dur
+        prev_after = self.queued_after
         if restarted:
             self.queued_after = None
         carry = None
@@ -1096,12 +1246,11 @@ class Rotation(threading.Thread):
                 # direkt gestartet, aber Spotify spielt etwas anderes
                 self.song_failed(self.jumped, "Direktstart wurde ignoriert")
                 self.jumped = None
-            elif self.queued_uri and uri != self.queued_uri and self.queued_after == self.cur:
-                self.mismatch[self.queued_uri] += 1
-                if self.mismatch[self.queued_uri] >= 2:  # 2x kam etwas anderes statt dieses Songs
+            elif self.queued_uri and uri != self.queued_uri and prev_after == self.cur:
+                if restarted and uri not in self.pool:  # dieselbe fremde Version schon wieder
                     self.song_failed(self.queued_uri, "Spotify spielt stattdessen etwas anderes")
-                    self.song_failed(self.queued_uri, "Spotify spielt stattdessen etwas anderes")
-                self.suspect = self.queued_uri  # gleich in der Warteschlange nachsehen, ob er noch drin ist
+                else:
+                    self.suspect = self.queued_uri  # gleich in der Warteschlange nachsehen, ob er noch drin ist
             if uri == self.jumped:
                 self.jumped = None
             elif self.pending[uri] > 0:
@@ -1110,6 +1259,7 @@ class Rotation(threading.Thread):
             # Tool frisch gestartet: nur den Song, der beim Beenden lief, zu Ende laufen lassen
             first_seen = self.cur is None and uri == self.saved_cur
             self.cur, self.cur_counted = uri, uri in self.played
+            self.fails.pop(uri, None)  # laeuft ja doch
             if not was_queued and not first_seen and uri in self.pool and uri in self.played:
                 nxt = self.pick_next(exclude=uri)
                 if nxt:
@@ -1146,19 +1296,28 @@ class Rotation(threading.Thread):
                 return
             self.fresh_start = False
             self.peeked = None  # jetzt frisch in die Warteschlange schauen
-        if carry is not None and dur < 150000 and self.peek_ok and not self.fresh_start:
+        if self.recheck and playing:
+            self.peeked = None  # nach einer Pause frisch in die Warteschlange schauen
+        if carry is not None and not self.suspect and not self.recheck and dur < 150000 and self.peek_ok and not self.fresh_start:
             self.upcoming, self.peeked = carry, (uri, "start")  # kurzer Song: Start-Abfrage der Warteschlange sparen
         # Vorschau: kommt als Naechstes ein Song, der in dieser Runde schon lief?
         phase = ("final" if remaining <= 2500 else "spät" if remaining <= 6000 else
                  "früh" if remaining <= self.QUEUE_BEFORE * 1000 else "start")
         if self.spar:  # Sparmodus: nur 2 Queue-Abfragen pro Song (Start + kurz vor Ende)
             phase = "final" if remaining <= 2500 else "start"
+        err = None
         if playing and self.peek_ok and self.peeked != (uri, phase):
             self.peeked = (uri, phase)  # nur 3x pro Song in die Warteschlange schauen
             try:
                 upcoming = [self.norm(i) for i in self.sp.get_queue()]
                 self.upcoming = upcoming
-                if self.suspect:
+                if self.recheck and upcoming:
+                    self.recheck = False
+                    if self.queued_after == uri and self.queued_uri and self.queued_uri not in upcoming:
+                        self.pending[self.queued_uri] = 0
+                        self.queued_after = None  # Warteschlange ging in der Pause verloren -> neu einreihen
+                        self.suspect = None
+                if self.suspect and upcoming:  # leere Antwort sagt nichts aus
                     if self.suspect not in upcoming and self.suspect != uri:
                         self.song_failed(self.suspect, "verschwand aus der Warteschlange")
                     self.suspect = None
@@ -1166,9 +1325,14 @@ class Rotation(threading.Thread):
                 bad = nxt_up and nxt_up in self.pool and nxt_up in self.played
                 self.bypass_for = uri if bad else None
             except SpotifyError as e:
-                self.peek_ok = False
                 self.upcoming = None
-                self.log(f"⚠ Warteschlange nicht lesbar ({e}) – Vorschau aus, nur Sofort-Skip aktiv")
+                if "Abfragelimit" in str(e):
+                    raise
+                if "API-Fehler 403" in str(e):  # sonst nur kurze Stoerung -> beim naechsten Mal wieder versuchen
+                    err = e
+            if err:
+                self.peek_ok = False
+                self.log(f"⚠ Warteschlange nicht lesbar ({err}) – Vorschau aus, nur Sofort-Skip aktiv")
         if playing and self.bypass_for == uri and remaining <= (2600 if self.extreme else 1500):
             # einen Song waehlen, der NICHT schon in der Warteschlange steht (sonst entsteht ein Doppel)
             nxt = self.pick_next(exclude={uri, *(self.upcoming or [])}) or self.pick_next(exclude=uri)
@@ -1235,23 +1399,30 @@ class Rotation(threading.Thread):
             self.next_wait = min(self.MAX_WAIT, (remaining - self.QUEUE_BEFORE * 1000) / 1000)
         elif remaining > 6000:
             self.next_wait = max(1, (remaining - 5500) / 1000)
-        elif self.spar and remaining > 3600:
-            self.next_wait = max(1, (remaining - 2400) / 1000)  # Sparmodus: weniger Abfragen am Songende
         else:
             self.next_wait = 1
         if playing and prog < 15000 and not self.spar and not self.extreme:
             self.next_wait = min(self.next_wait, 5)  # nach Songwechsel etwas oefter schauen
+        self.end_polls = self.end_polls + 1 if playing and remaining <= 2600 else 0
+        if self.end_polls > 10:
+            self.next_wait = 30  # Spotify haengt am Songende fest -> nicht jede Sekunde fragen
         now = item.get("name", "?")
         self.status = f"{self.progress()} · {'läuft' if playing else 'pausiert'}: {now}"
 
     def run(self):
         last_refresh = 0
         errors = 0
+        announced = False
+        if self.prev and self.prev.is_alive():  # nie zwei Rotationen gleichzeitig
+            self.prev.join(60)
+            self.load_state()  # Stand, den die alte zuletzt gespeichert hat
+        self.prev = None
         while not self.stop_event.is_set():
             try:
                 if time.time() - last_refresh > self.REFRESH:
                     first = last_refresh == 0
-                    if first:
+                    if first and not announced:
+                        announced = True
                         self.log("Rotation startet – lade Playlist …")
                     self.refresh()
                     last_refresh = time.time()
@@ -1274,7 +1445,7 @@ class Rotation(threading.Thread):
                     self.cur_counted = True  # laufenden Song nicht in die neue Runde 1 zaehlen
                     self.round = 0
                     self.new_round(announce=False)
-                if self.last_active and time.time() - self.last_active > 90:
+                if self.last_active and time.time() - self.last_active > self.planned + 90:
                     self.backfill(self.last_active)
                     self.last_active = time.time()
                     self.save()
@@ -1284,6 +1455,7 @@ class Rotation(threading.Thread):
                 self.step()
                 first_active = self.last_active is None
                 self.last_active = time.time()
+                self.planned = self.next_wait
                 if first_active:
                     self.save()
                 errors = 0
@@ -1295,10 +1467,26 @@ class Rotation(threading.Thread):
                 self.next_wait = min(300, self.POLL * 2 ** min(errors, 7))  # nicht hämmern
                 if time.time() < self.sp.blocked_until:
                     self.next_wait = min(900, self.sp.blocked_until - time.time() + 1)
-            self.wake.wait(self.next_wait)
-            self.wake.clear()
+            self.pause_until_next()
         self.log("Rotation gestoppt")
         self.status = "aus"
+
+    def pause_until_next(self):
+        """Warten. Ohne Wiedergabe nebenbei (ohne Abfrage) schauen, ob am PC Play gedrueckt wurde."""
+        end = time.time() + self.next_wait
+        watch = self.idle_from is not None and time.time() >= self.sp.blocked_until
+        before = spotify_local() if watch else None
+        while True:
+            left = end - time.time()
+            if left <= 0 or self.wake.wait(min(left, 3) if watch else left):
+                break
+            if watch:
+                now = spotify_local()
+                if (now is None) != (before is None) or bool(now) != bool(before):
+                    self.wake.wait(2)  # Spotify kurz Zeit geben, es zu melden
+                    self.nodev = 0
+                    break
+        self.wake.clear()
 
     def stop(self):
         self.stop_event.set()
@@ -1386,12 +1574,13 @@ class App(tk.Tk):
         super().__init__()
         self.title(f"{APP} v{APP_VERSION}")
         self.geometry("1100x660")
-        self.minsize(820, 520)
+        self.minsize(940, 620)
         self.cfg = load_json(CONFIG_FILE, {})
         self.out = queue.Queue()
         self.watcher = None
         self.rotation = None
         self._sp = None
+        self._old_rot = None
 
         self.skip_var = tk.BooleanVar(value=self.cfg.get("skip_counts", False))
         self.client_var = tk.StringVar(value=self.cfg.get("client_id", ""))
@@ -1439,7 +1628,7 @@ class App(tk.Tk):
         ttk.Label(sbar, text=f"v{APP_VERSION}").pack(side="right", padx=(0, 6))
 
         # ---- Reiter
-        tabs = ttk.Notebook(self)
+        tabs = self.tabs = ttk.Notebook(self)
         tabs.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         self.texts = {}
         self._played_sig = None
@@ -1477,7 +1666,7 @@ class App(tk.Tk):
         self.played_list.pack(side="left", fill="both", expand=True)
 
         # Reiter 2: Playlist-Änderungen
-        ptab = ttk.Frame(tabs, padding=(0, 6, 0, 0))
+        ptab = self.ptab = ttk.Frame(tabs, padding=(0, 6, 0, 0))
         tabs.add(ptab, text="Playlist-Änderungen")
         ptool = ttk.Frame(ptab)
         ptool.pack(fill="x", pady=(0, 6))
@@ -1491,7 +1680,7 @@ class App(tk.Tk):
         tabs.add(stab, text="Einstellungen")
         stab.columnconfigure(0, weight=1, uniform="c")
         stab.columnconfigure(1, weight=1, uniform="c")
-        HINT = 400  # Zeilenumbruch der Hinweistexte, damit nichts aus der Karte läuft
+        HINT = 340  # Zeilenumbruch der Hinweistexte, damit nichts aus der Karte läuft
 
         def card(title, r, c):
             f = ttk.LabelFrame(stab, text=title, padding=10)
@@ -1550,7 +1739,11 @@ class App(tk.Tk):
         irow = ttk.Frame(k)
         irow.grid(row=0, column=0, sticky="w")
         ttk.Label(irow, text="Änderungen prüfen alle").pack(side="left")
-        ttk.Spinbox(irow, from_=15, to=3600, increment=60, textvariable=self.int_var, width=6).pack(side="left", padx=4)
+        ip = ttk.Spinbox(irow, from_=15, to=3600, increment=60, textvariable=self.int_var, width=6,
+                         command=self.on_interval_changed)
+        ip.pack(side="left", padx=4)
+        ip.bind("<FocusOut>", lambda e: self.on_interval_changed())
+        ip.bind("<Return>", lambda e: self.on_interval_changed())
         ttk.Label(irow, text="Sekunden").pack(side="left")
         ttk.Label(k, text="Bei „Extrem sparen“ wird mindestens alle 600 Sekunden geprüft.",
                   wraplength=HINT, justify="left").grid(row=1, column=0, sticky="w", pady=(6, 8))
@@ -1706,6 +1899,8 @@ class App(tk.Tk):
                      bordercolor=c["bg"], arrowcolor=c["muted"])
         st.configure("Horizontal.TScrollbar", background=c["panel"], troughcolor=c["bg"],
                      bordercolor=c["bg"], arrowcolor=c["muted"])
+        for w in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            st.map(w, background=[("disabled", c["bg"]), ("active", c["hover"])])
         st.configure("TPanedwindow", background=c["border"])
         st.configure("Horizontal.TProgressbar", background=c["accent"], troughcolor=c["field"],
                      bordercolor=c["border"], lightcolor=c["accent"], darkcolor=c["accent"])
@@ -1772,6 +1967,7 @@ class App(tk.Tk):
     def on_update_result(self, kind, info, manual):
         self.upd_btn.config(state="normal")
         if kind == "update_error":
+            self.upd_btn.config(text="Nach Updates suchen")
             if manual:
                 messagebox.showerror(APP, f"Update-Prüfung fehlgeschlagen:\n{info}")
             return
@@ -1801,6 +1997,7 @@ class App(tk.Tk):
     # --- Diagnose
     def diagnose(self):
         sp, pid = self.get_sp(), parse_playlist_id(self.pl_var.get())
+        self.tabs.select(self.ptab)  # dort erscheint das Ergebnis
 
         def say(t):
             self.out.put(f"[{now_str()}] [Prüfung] {t}")
@@ -1837,6 +2034,9 @@ class App(tk.Tk):
                                   "keine aktive Wiedergabe (ok, wenn gerade nichts läuft)"))
             except Exception as e:
                 say(f"Player FEHLER: {e}")
+            loc = spotify_local()
+            say("Spotify-App auf diesem PC: " + ("nicht gefunden" if loc is None else
+                                                 f"spielt \"{loc}\"" if loc else "offen, spielt nichts"))
             say("Prüfung fertig.")
         threading.Thread(target=work, daemon=True).start()
 
@@ -1844,7 +2044,7 @@ class App(tk.Tk):
     def toggle_rotation(self, manual=True):
         if self.rotation:
             self.rotation.stop()
-            self.rotation = None
+            self._old_rot, self.rotation = self.rotation, None
             self.rot_btn.config(text="▶ Rotation starten")
             if manual:
                 self.cfg["rotation_on"] = False
@@ -1863,7 +2063,8 @@ class App(tk.Tk):
         self.save_cfg()
         self.rotation = Rotation(sp, pid, self.out, self.skip_var.get(), start_playback=manual,
                                  spar=self.spar_var.get(), extreme=self.spar2_var.get(),
-                                 exact=self.exact_var.get())
+                                 exact=self.exact_var.get(), prev=self._old_rot)
+        self._old_rot = None
         sp.snapshot_ttl = 540 if self.spar2_var.get() else 0
         self.rotation.MIN_PLAY_MS = self.min_play_s() * 1000
         self.rotation.KEEP_BACK = self.keep_back()
@@ -2017,6 +2218,11 @@ class App(tk.Tk):
                         start_in_tray=self.start_tray_var.get() if hasattr(self, "start_tray_var") else True)
         save_json(CONFIG_FILE, self.cfg)
 
+    def on_interval_changed(self):
+        if self.watcher:
+            self.watcher.interval = max(self.interval(), 600) if self.spar2_var.get() else self.interval()
+        self.save_cfg()
+
     def interval(self):
         try:
             return max(15, int(self.int_var.get()))
@@ -2034,6 +2240,7 @@ class App(tk.Tk):
             return
         self.save_cfg()
         self.login_btn.config(state="disabled")
+        self.tabs.select(self.ptab)
         self.status.config(text="Browser-Login läuft …")
 
         sp = self.get_sp()
@@ -2078,6 +2285,12 @@ class App(tk.Tk):
             self.quit_app()
 
     def quit_app(self):
+        try:
+            self.save_cfg()
+            if self._sp:
+                self._sp.save_usage()
+        except OSError:
+            pass
         if self.watcher:
             self.watcher.stop()
         if self.rotation:
@@ -2128,7 +2341,12 @@ def selftest():
         sys.exit(0)
     if "--selftest" in sys.argv:
         setup_ssl()
-        import tkinter  # GUI-Bibliothek muss sich laden lassen
+        _spotify_titles()  # Windows-Aufrufe muessen ohne Fehler durchlaufen
+        app = App()        # Fenster wirklich aufbauen
+        for t in app.tabs.tabs():
+            app.tabs.select(t)
+            app.update()
+        app.quit_app()
         with open(os.path.join(BASE_DIR, "selftest_ok.txt"), "w", encoding="utf-8") as f:
             f.write(f"v{APP_VERSION} gestartet mit {sys.argv[1:]}\n")
         sys.exit(0)

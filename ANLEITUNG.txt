@@ -218,3 +218,11 @@ GESPIELT-ZEIT GENAU (Haekchen "Gespielt-Zeit genau", Standard aus)
 - Nur fuer Extrem sparen. Das Tool sieht genau dann nach, wenn die eingestellte Zeit
   (z. B. 30 s) erreicht ist: 6 statt 5 Abfragen pro Song (ca. 1,7 pro Minute).
 - Ein in Spotify geskippter Song zaehlt nur, wenn er die Zeit wirklich gelaufen ist.
+
+
+PAUSE ÜBER DEN SPERRBILDSCHIRM (ab v1.0.21)
+-------------------------------------------
+Nach Pause und Play über den Windows-Sperrbildschirm spielt Spotify manchmal
+weiter, ohne es zu melden. Das Tool erkennt das am Fenstertitel der Spotify-App
+(kostet keine Abfrage) und holt die Steuerung nach einigen Sekunden zurück.
+Im Log steht dann "Spotify spielt, meldet es aber nicht".
